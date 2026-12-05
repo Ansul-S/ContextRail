@@ -65,10 +65,16 @@ class CliTest(TempHome):
         self.assertIn("Sessions:  a new session is offered at the wrap-up point; handoffs before it are checkpoints", result.stdout)
         self.assertIn("Why:       Handoff at 100,000 (50% of the window, before start 2,000 + soft_tokens 100,000 = 102,000)", result.stdout)
         self.assertIn("Warning:   The window size is assumed", result.stdout)
+        # A 1M model compacts at its auto-compact window, about 400k: estimated without a status line.
         self.at_tokens(60_000, model="claude-opus-5-5[1m]", start=50_522)
         result = self.run_cr("status", str(self.repo))
+        self.assertIn("Context:   60,000 tokens of context (≈15% of the 400k auto-compact window, estimated)", result.stdout)
         self.assertIn("Triggers:  handoff at 150,522 tokens, wrap-up at 180,522", result.stdout)
         self.assertIn("Why:       Handoff at 150,522 (start 50,522 + soft_tokens 100,000)", result.stdout)
+        self.assertIn("Warning:   The window size is estimated", result.stdout)
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "500k"}):
+            result = self.run_cr("status", str(self.repo))
+        self.assertIn("Context:   60,000 tokens of context (12% of the 500k auto-compact window)", result.stdout)
         self.assertNotIn("Warning:", result.stdout)
         self.assertIn("Handoff:   saved just now", result.stdout)
 
@@ -174,6 +180,13 @@ class PluginFilesTest(TempHome):
         register = (ROOT / "mods/contextrail-continue/hooks/register.tsx").read_text(encoding="utf-8")
         listed = register.split("const PASSIVE = [")[1].split("]")[0]
         self.assertEqual(tuple(part.strip().strip("'") for part in listed.split(",")), handlers.PASSIVE)
+
+    def test_mod_knows_a_fix_request(self):
+        register = (ROOT / "mods/contextrail-continue/hooks/register.tsx").read_text(encoding="utf-8")
+        prefix = register.split("const FIX = '")[1].split("'")[0]
+        self.assertEqual(prefix, prompts.FIX)
+        self.assertTrue(prompts.fix(["too long"]).startswith(prefix))
+        self.assertFalse(prompts.request("x tokens", 8_000, refresh=False).startswith(prefix))
 
     def test_mod_holds_its_offer_on_the_same_question_test(self):
         register = (ROOT / "mods/contextrail-continue/hooks/register.tsx").read_text(encoding="utf-8")

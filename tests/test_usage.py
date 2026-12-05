@@ -1,12 +1,15 @@
 import json
+import os
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
 
+from unittest import mock
+
 from contextrail import usage
-from tests.helpers import assistant, tool_result, user, write_transcript
+from tests.helpers import CLAUDE_ENV, assistant, tool_result, user, write_transcript
 
 
 class ReverseLinesTest(unittest.TestCase):
@@ -48,8 +51,14 @@ class LastUsageTest(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.path = Path(self._tmp.name) / "t.jsonl"
+        # No Claude Code settings or status-line reports but the test's own.
+        self._env = mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": self._tmp.name, "CONTEXTRAIL_HOME": self._tmp.name})
+        self._env.start()
+        for key in CLAUDE_ENV:
+            os.environ.pop(key, None)
 
     def tearDown(self):
+        self._env.stop()
         self._tmp.cleanup()
 
     def test_takes_latest_main_thread_message(self):
@@ -59,7 +68,7 @@ class LastUsageTest(unittest.TestCase):
         ])
         got = usage.last_usage(str(self.path))
         self.assertEqual(got.tokens, 50_000)
-        self.assertEqual((got.window, got.window_source), (200_000, "assumed"))
+        self.assertEqual((got.window, got.window_source), (200_000, "assumed"))  # a model name it doesn't know
         self.assertEqual(round(got.pct), 25)
 
     def test_skips_messages_without_usage(self):
@@ -96,17 +105,43 @@ class LastUsageTest(unittest.TestCase):
 
     def test_window_resolution(self):
         self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, 500_000), (500_000, "config"))
-        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, 500_000, 200_000), (500_000, "config"))
+        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, 500_000, (400_000, 1_000_000)), (500_000, "config"))
+        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, None, (400_000, 1_000_000)), (400_000, "statusline"))
         self.assertEqual(usage.resolve_window("claude-opus-5-5[1m]", 10, None, 200_000), (200_000, "statusline"))
-        self.assertEqual(usage.resolve_window("claude-opus-5-5[1m]", 10, None), (1_000_000, "model"))
-        self.assertEqual(usage.resolve_window("claude-opus-5-5", 250_000, None), (1_000_000, "observed"))
-        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, None), (200_000, "assumed"))
+        # Claude Code's own setting, capped at the model's window, or auto-compaction off.
+        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, None, None, 600_000), (600_000, "claude"))
+        self.assertEqual(usage.resolve_window("claude-haiku-4-5", 10, None, None, 600_000), (200_000, "claude"))
+        self.assertEqual(usage.resolve_window("claude-opus-5-5", 10, None, None, "off"), (1_000_000, "claude"))
+        self.assertEqual(usage.resolve_window("my-gateway-model", 250_000, None, None, "off"), (1_000_000, "observed"))
+        # Current 1M models compact at about 400k; past it, this account's window is the whole one.
+        for model in ("claude-opus-5-5", "claude-fable-5-2", "claude-sonnet-4-6", "claude-opus-4-1[1m]"):
+            self.assertEqual(usage.resolve_window(model, 10, None), (400_000, "estimated"), model)
+        self.assertEqual(usage.resolve_window("claude-opus-5-5", 401_000, None), (1_000_000, "observed"))
+        for model in ("claude-haiku-4-5-20251001", "claude-opus-4-1-20250805", "claude-3-5-sonnet-20241022"):
+            self.assertEqual(usage.resolve_window(model, 10, None), (200_000, "model"), model)
+        self.assertEqual(usage.resolve_window("my-gateway-model", 250_000, None), (1_000_000, "observed"))
+        self.assertEqual(usage.resolve_window("my-gateway-model", 10, None), (200_000, "assumed"))
+
+    def test_model_window(self):
+        cases = {
+            "claude-opus-5-5": 1_000_000, "us.anthropic.claude-opus-4-6-v1:0": 1_000_000, "claude-haiku-5-5": 1_000_000,
+            "anthropic/claude-opus-4-1": 200_000, "claude-sonnet-4-20250514": 200_000, "claude-sonnet-4-5[1m]": 1_000_000,
+            "claude-instant-1.2": 200_000, "gpt-5": None, "": None,
+        }
+        for model, window in cases.items():
+            self.assertEqual(usage.model_window(model), window, model)
 
     def test_describe(self):
         line = usage.Usage(tokens=104_213, model="m", window=200_000, window_source="assumed").describe()
         self.assertEqual(line, "104,213 tokens of context (≈52% of a 200k window, assumed)")
         line = usage.Usage(tokens=100_000, model="m", window=1_000_000, window_source="config").describe()
-        self.assertEqual(line, "100,000 tokens of context (≈10% of a 1M window)")
+        self.assertEqual(line, "100,000 tokens of context (10% of a 1M window)")
+        # As Claude Code's /context put it: 244.6k / 400k (61%).
+        line = usage.Usage(244_600, "claude-opus-5-5", 400_000, "statusline", full=1_000_000).describe()
+        self.assertEqual(line, "244,600 tokens of context (61% of the 400k auto-compact window)")
+        line = usage.Usage(307_561, "claude-opus-5-5", 400_000, "estimated", full=1_000_000).describe()
+        self.assertEqual(line, "307,561 tokens of context (≈77% of the 400k auto-compact window, estimated)")
+        self.assertEqual((usage.percent(5, 1_000), usage.percent(15, 1_000), usage.percent(1, 0)), (1, 2, 0))
 
 
 # The line Claude Code 2.1.308 writes where it compacts a transcript, trimmed.

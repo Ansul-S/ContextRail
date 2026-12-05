@@ -461,6 +461,11 @@ DEFAULT_ENTRY: Dict[str, Any] = {
     "trigger": None,
     # The latest turn that ended on an API error (StopFailure), and what it was.
     "failure": None,
+    # The handoff the agent wrote before ContextRail asked for a fix; the fix's sections go into it.
+    "draft": None,
+    # The latest Stop event ContextRail acted on (request, fix or save): a digest of its message, the
+    # context and the time, so the same event delivered twice (two copies of the plugin) acts once.
+    "handled": None,
 }
 
 
@@ -482,6 +487,10 @@ def session(state: Dict[str, Any], session_id: str) -> Dict[str, Any]:
             value = value if isinstance(value, int) and not isinstance(value, bool) and value >= 0 else None
         elif key in ("asked_kind", "saved_kind"):
             value = value if value in KINDS else None
+        elif key == "draft":
+            value = value if isinstance(value, str) else None
+        elif key == "handled":
+            value = value if isinstance(value, dict) else None
         entry[key] = value
     return entry
 

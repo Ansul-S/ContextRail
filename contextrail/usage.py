@@ -1,9 +1,13 @@
 """Current context usage, read from the end of a Claude Code transcript.
 
 Claude Code counts context as input + cache_creation + cache_read tokens of
-the latest main-thread assistant message. Hook payloads do not carry the
-window size, so it comes from config, from what the optional status-line
-wrapper recorded, or is inferred.
+the latest main-thread assistant message, and since 2.1.336 it measures them
+against the auto-compact window: the space it compacts in, which /context and
+the status line show as 100%. On most current 1M-window models that is about
+400k, and Claude Code compacts once a buffer below it is reached. Hook payloads
+carry neither size, so the window comes from config, from what the optional
+status-line wrapper recorded, from Claude Code's own settings, or is inferred
+from the model name.
 """
 
 from __future__ import annotations
@@ -21,6 +25,17 @@ from .store import claude_slug, read_json
 
 DEFAULT_WINDOW = 200_000
 LARGE_WINDOW = 1_000_000
+# Claude Code's auto-compact window on most current 1M-window models ("near 400K", 2.1.334). Claude
+# Code sets it per account and model, so without a status-line report it is an estimate.
+LARGE_COMPACT_WINDOW = 400_000
+# Claude Code reads a smaller CLAUDE_CODE_AUTO_COMPACT_WINDOW as this.
+MIN_COMPACT_WINDOW = 100_000
+# Model names as Claude Code's own models are named, with or without a provider prefix or date.
+FAMILY_RE = re.compile(r"claude-(opus|sonnet|haiku|fable)-(\d+)(?:-(\d{1,2})(?!\d))?")
+LEGACY_RE = re.compile(r"claude-(?:instant|2|3)\b")
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)([km]?)")
+# Sources that give the window Claude Code uses; the others are inferred.
+EXACT_SOURCES = ("config", "statusline", "claude")
 CHUNK = 256 * 1024
 MAX_SCAN = 16 * 1024 * 1024
 REPORT_FRESH = 24 * 3600
@@ -43,17 +58,35 @@ VERSION_LINES = 20
 class Usage:
     tokens: int
     model: str
-    window: int
-    window_source: str  # config | statusline | model | observed | assumed
+    window: int  # the window Claude Code measures context against (see resolve_window)
+    window_source: str  # config | statusline | claude | model | estimated | observed | assumed
+    full: Optional[int] = None  # the model's whole window, when known
 
     @property
     def pct(self) -> float:
         return 100.0 * self.tokens / self.window
 
     def describe(self) -> str:
-        window = f"{self.window // 1000}k" if self.window < LARGE_WINDOW else "1M"
-        note = ", assumed" if self.window_source == "assumed" else ""
-        return f"{self.tokens:,} tokens of context (≈{self.pct:.0f}% of a {window} window{note})"
+        """As in "307,561 tokens of context (77% of the 400k auto-compact window)": the share
+        Claude Code's /context and status line show, rounded as they round it."""
+        exact = self.window_source in EXACT_SOURCES
+        share = f"{'' if exact else '≈'}{percent(self.tokens, self.window)}%"
+        if self.full and self.window < self.full:
+            what = f"the {short(self.window)} auto-compact window"
+        else:
+            what = f"a {short(self.window)} window"
+        note = f", {self.window_source}" if self.window_source in ("estimated", "assumed") else ""
+        return f"{self.tokens:,} tokens of context ({share} of {what}{note})"
+
+
+def percent(tokens: int, window: int) -> int:
+    """tokens as a whole percentage of window, rounded half up as Claude Code rounds it."""
+    return int(100 * tokens / window + 0.5) if window > 0 else 0
+
+
+def short(tokens: int) -> str:
+    """200k, 400k, 1M, 1.5M."""
+    return f"{tokens / LARGE_WINDOW:g}M" if tokens >= LARGE_WINDOW else f"{round(tokens / 1000)}k"
 
 
 def reverse_lines(path: str, max_bytes: int = MAX_SCAN) -> Iterator[bytes]:
@@ -96,14 +129,19 @@ def session_report(session_id: str) -> Optional[Path]:
     return config.home() / "sessions" / f"{session_id}.json"
 
 
-def reported_window(session_id: str) -> Optional[int]:
-    """The window size the status line reported for this session in the last 24 hours."""
+def reported_window(session_id: str) -> Optional[Tuple[int, int]]:
+    """The window Claude Code measured this session's context against, as the status line reported it
+    in the last 24 hours, and the model's whole window: (compact window, whole window)."""
     path = session_report(session_id)
     report = read_json(path) if path else {}
     window, stamp = report.get("window"), report.get("ts")
     if not isinstance(window, int) or window <= 0 or not isinstance(stamp, (int, float)):
         return None
-    return window if time.time() - stamp < REPORT_FRESH else None
+    if not 0 <= time.time() - stamp < REPORT_FRESH:
+        return None
+    compact = report.get("compact_window")  # absent in reports written before ContextRail 0.7
+    compact = compact if isinstance(compact, int) and 0 < compact <= window else window
+    return compact, window
 
 
 def transcripts(cwd: Path) -> List[Path]:
@@ -114,15 +152,118 @@ def transcripts(cwd: Path) -> List[Path]:
     return sorted(found, key=lambda path: path.stat().st_mtime, reverse=True)
 
 
-def resolve_window(model: str, tokens: int, configured: Optional[int], reported: Optional[int] = None) -> Tuple[int, str]:
+def model_window(model: str) -> Optional[int]:
+    """The model's whole context window, from its name: 1M with a [1m] tag and for the models that have
+    it (Opus and Sonnet 4.6 and later, Haiku 5 and later, Fable), 200k for older ones, None for a name
+    ContextRail doesn't recognise."""
+    name = model.lower()
+    if "[1m]" in name:
+        return LARGE_WINDOW
+    match = FAMILY_RE.search(name)
+    if match is None:
+        return DEFAULT_WINDOW if LEGACY_RE.search(name) else None
+    family, version = match.group(1), (int(match.group(2)), int(match.group(3) or 0))
+    if family == "fable" or version >= (5, 0) or (family in ("opus", "sonnet") and version >= (4, 6)):
+        return LARGE_WINDOW
+    return DEFAULT_WINDOW
+
+
+def parse_size(value: Any) -> Optional[int]:
+    """A window size as Claude Code's settings write it: 400000, "400000", "400k" or "0.4M"."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        return int(value) if value > 0 else None
+    if not isinstance(value, str):
+        return None
+    match = SIZE_RE.fullmatch(value.strip().lower().replace(",", "").replace("_", ""))
+    if match is None:
+        return None
+    number, unit = match.groups()
+    size = round(float(number) * {"": 1, "k": 1_000, "m": 1_000_000}[unit])
+    return size if size > 0 else None
+
+
+def _truthy(value: Optional[str]) -> bool:
+    return (value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _same_model(key: str, model: str) -> bool:
+    """Whether a model name in Claude Code's per-model settings names this model: the same name
+    without a [1m] tag, date or provider prefix, or its family's alias, such as "opus"."""
+    def plain(name: str) -> str:
+        name = name.lower().replace("[1m]", "").strip()
+        name = name[name.find("claude-"):] if "claude-" in name else name
+        return re.sub(r"-\d{8}$", "", name)
+
+    key, name = plain(key), plain(model)
+    if key in ("opus", "sonnet", "haiku", "fable"):
+        match = FAMILY_RE.search(name)
+        return match is not None and match.group(1) == key
+    return bool(key) and key == name
+
+
+def claude_setting(model: str, cwd: Optional[Path] = None) -> Any:
+    """What Claude Code's own environment and settings say about the auto-compact window for this
+    model: a size in tokens, "off" when auto-compaction is off, or None for its default ("auto").
+    Reads the variables Claude Code reads, then the user's, the project's and the local settings
+    files, where /autocompact saves its size; managed settings and ~/.claude.json are not read."""
+    if _truthy(os.environ.get("DISABLE_COMPACT")) or _truthy(os.environ.get("DISABLE_AUTO_COMPACT")):
+        return "off"
+    size = parse_size(os.environ.get("CLAUDE_CODE_AUTO_COMPACT_WINDOW"))
+    if size:
+        return max(size, MIN_COMPACT_WINDOW)
+    paths = [config.claude_dir() / "settings.json"]
+    if cwd is not None:
+        paths += [cwd / ".claude" / "settings.json", cwd / ".claude" / "settings.local.json"]
+    enabled: Any = None
+    default: Any = None
+    by_model: Dict[str, Any] = {}
+    for path in paths:  # later files win, as in Claude Code
+        settings = read_json(path)
+        if isinstance(settings.get("autoCompactEnabled"), bool):
+            enabled = settings["autoCompactEnabled"]
+        per_model = {
+            key: value["autoCompactWindow"]
+            for key, value in _object(settings.get("modelSettings")).items()
+            if isinstance(value, dict) and "autoCompactWindow" in value
+        }
+        if "autoCompactWindow" in settings:
+            default, by_model = settings["autoCompactWindow"], per_model
+        else:
+            by_model.update(per_model)
+    if enabled is False:
+        return "off"
+    value = next((value for key, value in by_model.items() if _same_model(key, model)), default)
+    size = parse_size(value)
+    return max(size, MIN_COMPACT_WINDOW) if size else None
+
+
+def resolve_window(
+    model: str, tokens: int, configured: Optional[int], reported: Any = None, setting: Any = None,
+) -> Tuple[int, str]:
+    """The window ContextRail measures context against: the one Claude Code measures it against,
+    which is its auto-compact window, or the model's whole window when auto-compaction is off.
+    reported: the status line's (compact window, whole window), or a bare size. setting: what
+    claude_setting() found. Returns (size, source)."""
     if configured:
         return configured, "config"
     if reported:
-        return reported, "statusline"
-    if "[1m]" in model.lower():
-        return LARGE_WINDOW, "model"
+        return (reported[0] if isinstance(reported, tuple) else reported), "statusline"
+    full = model_window(model)
+    if isinstance(setting, int):
+        return (min(setting, full) if full else setting), "claude"
+    if setting == "off":
+        if full:
+            return full, "claude"
+        return (LARGE_WINDOW, "observed") if tokens > DEFAULT_WINDOW else (DEFAULT_WINDOW, "assumed")
+    if full == LARGE_WINDOW:
+        # Context past the usual auto-compact window means this account compacts later: at the whole window.
+        return (LARGE_WINDOW, "observed") if tokens > LARGE_COMPACT_WINDOW else (LARGE_COMPACT_WINDOW, "estimated")
+    if full:
+        return full, "model"
     if tokens > DEFAULT_WINDOW:
-        return LARGE_WINDOW, "observed"
+        return LARGE_WINDOW, "observed"  # Claude Code compacts a model it doesn't know at its whole window
     return DEFAULT_WINDOW, "assumed"
 
 
@@ -160,7 +301,11 @@ def claude_version(transcript_path: Optional[str]) -> Optional[Tuple[int, int, i
     return None
 
 
-def last_usage(transcript_path: Optional[str], configured_window: Optional[int] = None) -> Optional[Usage]:
+def last_usage(
+    transcript_path: Optional[str], configured_window: Optional[int] = None, cwd: Optional[Path] = None,
+) -> Optional[Usage]:
+    """The context at the latest main-thread reply, and the window it is measured against.
+    cwd: the project folder, for its Claude Code settings."""
     if not transcript_path:
         return None
     try:
@@ -177,8 +322,12 @@ def last_usage(transcript_path: Optional[str], configured_window: Optional[int] 
             model = str(_object(entry.get("message")).get("model") or "")
             # Transcripts are named <session id>.jsonl, the id the status line reports under.
             reported = None if configured_window else reported_window(Path(transcript_path).stem)
-            window, source = resolve_window(model, tokens, configured_window, reported)
-            return Usage(tokens=tokens, model=model, window=window, window_source=source)
+            setting = None if configured_window or reported else claude_setting(model, cwd)
+            window, source = resolve_window(model, tokens, configured_window, reported, setting)
+            full = reported[1] if reported else model_window(model)
+            if source == "observed" or (full and window > full):
+                full = max(full or 0, window)
+            return Usage(tokens=tokens, model=model, window=window, window_source=source, full=full)
     except OSError:
         return None
     return None

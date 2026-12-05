@@ -33,6 +33,8 @@ handoff point = min(start + soft_tokens, window × soft_pct %)
 wrap-up point = min(start + hard_tokens, window × hard_pct %), and never before the handoff point
 ```
 
+The window is the one Claude Code measures context against: its auto-compact window, the size `/context` shows as 100%. On most current 1M-window models that is about 400k unless you change it with `/autocompact`, and on 200k models it is the whole window. So "50%" means what Claude Code shows as 50%.
+
 - **Your token settings decide** whenever the window is big enough. The shares are a guard for small windows: they can only bring a point forward, never push it back. To loosen a guard, raise `soft_pct` or `hard_pct` (up to 100).
 - **Each setting can be set on its own.** If you raise only `soft_tokens` past the fallback `hard_tokens`, the wrap-up point follows it, 30,000 later.
 - **Settings are checked.** `soft_tokens` and `hard_tokens` must be above 0, and the shares 1 to 100; an invalid value is ignored. If you set `hard_tokens` yourself and it is not above `soft_tokens`, ContextRail uses `soft_tokens` + 30,000 until you fix it. `/contextrail:doctor` and `/contextrail:status` say so.
@@ -43,18 +45,19 @@ Examples. These are starting points to try, not guarantees: no setting keeps a m
 | Your setup | `config.json` | Handoff and wrap-up, with a 50k start |
 | --- | --- | --- |
 | 200k window, the fallbacks | nothing | 100k and 130k: the shares decide |
-| 1M window, long working sessions | `{"soft_tokens": 400000, "hard_tokens": 550000}` | 450k and 600k |
-| 1M window, shorter sessions | `{"soft_tokens": 150000, "hard_tokens": 200000}` | 200k and 250k |
+| 1M model, 400k auto-compact window, long sessions | `{"soft_tokens": 200000, "hard_tokens": 250000, "soft_pct": 70, "hard_pct": 80}` | 250k and 300k |
+| 1M model, `/autocompact` set to 1M, long sessions | `{"soft_tokens": 400000, "hard_tokens": 550000}` | 450k and 600k |
+| 1M model, shorter sessions | `{"soft_tokens": 150000, "hard_tokens": 200000}` | 200k and 250k |
 | 200k window, more room before the handoff | `{"soft_pct": 60, "hard_pct": 70}` | 120k and 140k |
 | Quick tasks, a fresh session at a fixed size | `/contextrail:lightning 150k` | 150k, then a new session |
 
-On a 1M window, the large settings only work when ContextRail knows the window size (see below). Otherwise it assumes 200k, and the shares of that bring the handoff to 100k.
+A point past the auto-compact window's free space comes too late: Claude Code compacts first (at about 367k on a 400k window). The shares keep the points before that. With an estimated window (see below), the status line gives the exact size.
 
 Why the fallbacks are what they are:
 
 - **Sessions don't start empty.** Claude Code's system prompt and tools, skills, MCP instructions, `CLAUDE.md` files and the loaded handoff often add up to 30-50k tokens before any work. So the token settings count from the context at the session's first reply, or the first one after compaction. Claude Code sometimes sends its skill, agent and MCP listings only after the first reply, which can add about 30k tokens; then the start is the context at the second reply. `/contextrail:status` shows the start.
-- **Usable space is smaller than the window.** Claude Code reserves roughly 16% of the window for auto-compaction, so 50% of the raw window is about 60% of the space you can actually use.
-- **The agent needs to still be sharp.** Asking at 50% leaves headroom for writing the handoff (3-5k tokens) while the agent is still at its best. Auto-compaction fires around 83%, which is too late for a good summary.
+- **Usable space is smaller than the window.** Claude Code keeps an autocompact buffer at the top of its auto-compact window (33k, as `/context` shows it) and compacts when the context reaches it: at about 83% of a 200k window and 92% of a 400k one.
+- **The agent needs to still be sharp.** Asking at 50% leaves headroom for writing the handoff (3-5k tokens) while the agent is still at its best. Auto-compaction comes too late for a good summary.
 - **Absolute tokens and shares do different jobs.** Answer quality can decline gradually as a session grows, whatever the window size, but where that starts depends on the model and the task. The fallback token settings are cautious; on a 1M window they decide, well before the 50% share. On a 200k window the shares decide instead, so a session still hands off before auto-compaction.
 
 ### What waits
@@ -69,11 +72,11 @@ A request is held back, never dropped, in three cases. Each wait ends at the wra
 
 Context usage is read from the session transcript, the way Claude Code computes it for `/context`: the context sent with the latest reply. Claude Code writes the reply that ends a turn to the transcript around the time the Stop hook runs, sometimes only after it. Within 30k tokens of the next request point, the Stop hook waits up to 0.5 s for that reply; elsewhere it doesn't wait, so turns end as fast as without it. When the reply arrives only after the hook, the request can come one turn late.
 
-Hook payloads don't include the window size. ContextRail takes it from `window_tokens` if set, else from the status-line wrapper below, else from a `[1m]` in the model name, else from usage that has already passed 200k. Failing all of those it assumes 200k. Several current models have a 1M window without saying so in their name. With an assumed window, `/contextrail:doctor` warns, and the request note and `/contextrail:status` say how far the 50% share moved the handoff.
+Since 2.1.336, Claude Code measures that context against its auto-compact window, and ContextRail measures against the same size, so a request says "307,561 tokens of context (77% of the 400k auto-compact window)" when Claude Code shows 77%. Hook payloads don't include the size. ContextRail takes it from `window_tokens` if set, else from the status-line wrapper below, else from Claude Code's own settings: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `DISABLE_AUTO_COMPACT` and `DISABLE_COMPACT`, and the `autoCompactWindow` and `autoCompactEnabled` settings that `/autocompact` and `/config` write. Failing those, it goes by the model name: Opus and Sonnet 4.6 and later, Haiku 5 and later, Fable, and names with `[1m]` have a 1M window and are estimated at 400k (Claude Code sets the size per account and model, so the estimate can be off); older models have 200k. A name it doesn't recognise counts as 200k until usage passes that. With an estimated or assumed window, `/contextrail:doctor` warns, and the request note and `/contextrail:status` say so and how far the 50% share moved the handoff.
 
 ## The status line
 
-Claude Code tells the status line the window size, but not the hooks. ContextRail can sit in front of your status line, note the size for its hooks, and pass your status line through unchanged:
+Claude Code tells the status line the window size and how full its auto-compact window is (`used_percentage`), but not the hooks. ContextRail can sit in front of your status line, work out the auto-compact window from that share, note it for its hooks, and pass your status line through unchanged:
 
 ```
 /contextrail:doctor --setup-statusline
@@ -84,7 +87,7 @@ This writes a small launcher to `~/.contextrail/bin/statusline` and prints the `
 If you have no status line, the launcher shows ContextRail's own: a rail that fills up as the session grows.
 
 ```
-━━━━━━●┄┄┄┄┄┄┄┄┄┄┄┄┄◆┄┄┄  52k · handoff at 150k · 98k to go · 5% of 1M window · Opus 5.5 · my-project
+━━━━━━●┄┄┄┄┄┄┄┄┄┄┄┄┄◆┄┄┄  52k · handoff at 150k · 98k to go · 13% of 400k window · Opus 5.5 · my-project
 ```
 
 - **The rail** runs from an empty context to the wrap-up point. `━` is context used, `●` is where the session is now, `┄` is the room left, and `◆` is where ContextRail will ask for the next handoff. After a save, `◇` marks where it was written.
@@ -134,7 +137,7 @@ y: Start a new session   n: Keep this session
 - **To stay**, press n or Esc, or send a prompt. Text in the prompt box when the countdown ends also keeps the session. y starts the new session at once.
 - **The rail turns blue**, between two bolts, and ends where the new session starts: `⚡━━━━━━━━━━━━●┄┄┄┄⚡  152k · new session at 200k · 48k to go`.
 
-The limit can be written 200k, 0.2M, 200000 or 200,000, and must be at least 10k. A session that starts near it still gets 20k tokens of work first. `soft_pct` still caps it. The wrap-up warning comes `hard_tokens` − `soft_tokens` (30k with the fallbacks) after the Lightning point. It is saved as `lightning_tokens` in `~/.contextrail/config.json`, so it applies in every project; `CONTEXTRAIL_LIGHTNING_TOKENS` overrides it. Without `contextrail-continue`, the handoff is still saved at the limit, and `/clear` continues from it.
+The limit can be written 200k, 0.2M, 200000 or 200,000, and must be at least 10k. A session that starts near it still gets 20k tokens of work first. `soft_pct` still caps it: on a 400k auto-compact window, at 200k. For a later limit, raise `soft_pct`, keeping it before auto-compaction. The wrap-up warning comes `hard_tokens` − `soft_tokens` (30k with the fallbacks) after the Lightning point. It is saved as `lightning_tokens` in `~/.contextrail/config.json`, so it applies in every project; `CONTEXTRAIL_LIGHTNING_TOKENS` overrides it. Without `contextrail-continue`, the handoff is still saved at the limit, and `/clear` continues from it.
 
 ## All settings
 
@@ -164,8 +167,8 @@ Settings are applied in this order, later ones winning: built-in defaults, `~/.c
 }
 ```
 
-- `max_chars` caps the part the agent writes (8,000 characters, about 2k tokens). Together with the facts ContextRail adds, that fits Claude Code's 10,000-character limit for what a hook loads into a session. A longer handoff loads shortened, least important items first, with a pointer to the full file. [eval.md](eval.md) compares caps on real sessions.
-- `content_checks` holds the handoff against what ContextRail recorded: uncommitted files edited in the session that it never mentions, a Done section with no evidence, a first next step with nothing concrete in it, and a Done item that says a check passed when the facts show it failed. A gap gets one fix request.
+- `max_chars` caps the part the agent writes (8,000 characters, about 2k tokens). Together with the facts ContextRail adds, that fits Claude Code's 10,000-character limit for what a hook loads into a session. A handoff up to 25% longer is saved as it is, with a note; a longer one gets a fix request. One that doesn't fit loads shortened, least important items first, with a pointer to the full file. [eval.md](eval.md) compares caps on real sessions.
+- `content_checks` holds the handoff against what ContextRail recorded: uncommitted files edited in the session that it never mentions, a Done section with no evidence, a first next step with nothing concrete in it, and a Done item that says a check passed when the facts show it failed. A gap gets one fix request, which asks for only the sections that change; ContextRail puts them into the handoff it has, so the handoff isn't written out twice.
 - `checkpoint_tokens` is how far a session must grow past its start, having edited files, to get a checkpoint when it ends without a handoff.
 - `max_attempts` is how often one session is asked before ContextRail gives up and tells you to run `/contextrail:handoff`.
 - `inject_on` sets which session starts load the handoff (`startup`, `clear`, `compact`, `resume`). `max_age_days` skips older handoffs.
@@ -211,7 +214,7 @@ It picks the test, lint or build command out of each shell command. If the comma
 Each hook is one short Python process. `python3 tools/bench.py` measures them as Claude Code runs them, with a 5 MB transcript; on the maintainer's Mac with macOS's Python 3.9 (24 October 2026) the p95 was 89-96 ms for the hooks that run on every turn or tool call (32 ms of it Python's own start-up), 176 ms to load a handoff and 266 ms to save one. The budgets CI holds them to are 150 ms and 500 ms. Version-manager shims such as pyenv can add about 0.15 s per call; `/contextrail:doctor` measures yours.
 
 **Windows?**
-Not supported yet. The hooks run `python3`, and nothing has been tried in a real Claude Code session on Windows. CI runs the test suite there without failing the build on it. The status-line launcher is a shell script, so it works on macOS and Linux only. [compatibility.md](compatibility.md) has the details.
+Not supported yet. The hooks run `python3`, and nothing has been tried in a real Claude Code session on Windows. The test suite runs there in CI and must pass. The status-line launcher is a shell script, so it works on macOS and Linux only. [compatibility.md](compatibility.md) has the details.
 
 **Will it overwrite my notes?**
 The previous `HANDOFF.md` moves to `history/` each time a new one is saved; the last 20 are kept. `/contextrail:history` lists them, and `--restore N` brings one back.

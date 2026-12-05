@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from unittest import mock
 
-from contextrail import usage
+from contextrail import store, usage
 
 ROOT = Path(__file__).resolve().parent.parent
 CR = ROOT / "contextrail" / "cr.py"
@@ -22,6 +22,14 @@ GIT = ["git", "-c", "user.name=Test", "-c", "user.email=test@example.com", "-c",
 # Context at a test session's first reply, which the token limits count from. Small,
 # so limits in tests read as plain token counts.
 START = 2_000
+# A model name ContextRail doesn't recognise, so its window is assumed: 200k. Tests of other
+# windows name a model, such as claude-opus-5-5 (1M, about 400k before auto-compaction).
+MODEL = "claude-test-model"
+# Variables Claude Code sets, or reads for its auto-compact window, that tests run inside it must not see.
+CLAUDE_ENV = (
+    "CLAUDE_CODE_SESSION_ATTENDED", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+    "DISABLE_AUTO_COMPACT", "DISABLE_COMPACT",
+)
 
 VALID_BODY = """## Goal
 Add rate limiting to the public API so one client cannot starve the rest.
@@ -70,7 +78,7 @@ Add rate limiting to the public API so one client cannot starve the rest.
 Continue the API rate limiting from the handoff: read RATE_LIMIT_PER_MIN into create_app(), fix the limiter-before-auth order, then add the 429 test. Ask me about Retry-After first."""
 
 
-def assistant(tokens: int, model: str = "claude-sonnet-5-5", sidechain: bool = False,
+def assistant(tokens: int, model: str = MODEL, sidechain: bool = False,
               content: Optional[List[Dict[str, Any]]] = None, message_id: Optional[str] = None) -> Dict[str, Any]:
     return {
         "type": "assistant",
@@ -156,7 +164,8 @@ class TempHome(unittest.TestCase):
         self._wait.start()
         for key in [k for k in os.environ if k.startswith("CONTEXTRAIL_") and k not in env]:
             del os.environ[key]
-        os.environ.pop("CLAUDE_CODE_SESSION_ATTENDED", None)  # set when the tests run inside Claude Code
+        for key in CLAUDE_ENV:  # set when the tests run inside Claude Code
+            os.environ.pop(key, None)
 
     def tearDown(self) -> None:
         self._wait.stop()
@@ -173,5 +182,15 @@ class TempHome(unittest.TestCase):
         data.update(extra)
         return data
 
-    def at_tokens(self, tokens: int, model: str = "claude-sonnet-5-5", start: int = START) -> None:
+    def at_tokens(self, tokens: int, model: str = MODEL, start: int = START) -> None:
         write_transcript(self.transcript, [user("start"), assistant(start, model=model), assistant(tokens, model=model)])
+
+    def later(self, seconds: float = 10) -> None:
+        """Time passes, as it does between two turns: the Stop event the hooks last acted on is that much older.
+        Without it, the same message a moment later is the same event delivered twice."""
+        project = store.Project(self.repo)
+        state = store.load_state(project)
+        for entry in state["sessions"].values():
+            if isinstance(entry.get("handled"), dict) and isinstance(entry["handled"].get("time"), (int, float)):
+                entry["handled"]["time"] -= seconds
+        store.save_state(project, state)

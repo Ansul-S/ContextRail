@@ -69,6 +69,10 @@ class ConfigTest(TempHome):
         with mock.patch.dict(os.environ, {"CONTEXTRAIL_UNATTENDED": "1"}):
             self.assertTrue(config.load()["unattended"])
 
+    def test_a_forked_session_is_a_source_inject_on_may_name(self):
+        self.assertEqual(config._invalid({"inject_on": ["startup", "clear", "compact", "fork"]}), [])
+        self.assertNotIn("fork", config.DEFAULTS["inject_on"])  # a fork keeps the conversation, like resume
+
     def test_problems_lists_what_load_ignores(self):
         self.assertEqual(config.problems(), [])
         self.home.mkdir(parents=True)
@@ -85,7 +89,7 @@ class ConfigTest(TempHome):
         self.assertEqual(found, [
             f"{path}: 'sof_tokens' is not a setting (did you mean 'soft_tokens'?)",
             f"{path}: 'soft_pct' has an invalid value, 150",
-            f"{path}: 'inject_on' has unknown sources ['Resume']; use startup, resume, clear, compact",
+            f"{path}: 'inject_on' has unknown sources ['Resume']; use startup, resume, clear, compact, fork",
             f"{config.tilde(project_dir / 'config.json')} must hold a JSON object",
             "CONTEXTRAIL_SOFT_TOKENS has an invalid value, \"lots\"",
             "CONTEXTRAIL_WINDOW is not a setting (did you mean 'window_tokens'?)",

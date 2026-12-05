@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Tuple
 
-from . import __version__, config, facts, handlers, prompts, statusline, store
+from . import __version__, config, facts, handlers, handoff, prompts, statusline, store
 from .config import tilde
 from .usage import REPORT_FRESH, claude_projects, claude_version, last_usage, start_tokens, transcripts
 
@@ -35,8 +35,13 @@ ERROR_HEADER = re.compile(r"--- (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d) ?(.*)")
 WINDOW_SOURCES = {
     "config": "the window_tokens setting",
     "statusline": "the status line",
+    "claude": "Claude Code's auto-compact setting",
     "model": "the model name",
-    "observed": "usage above 200k",
+    "estimated": (
+        "an estimate: Claude Code compacts most 1M-window models at about 400k, but sets the size per "
+        "account and model. For the exact size, run /contextrail:doctor --setup-statusline, or set window_tokens"
+    ),
+    "observed": "usage past the usual window",
     "assumed": (
         "the 200k default. For the exact size, run /contextrail:doctor --setup-statusline, or set window_tokens"
     ),
@@ -227,16 +232,16 @@ def check_transcript(cwd: Path, cfg: Dict[str, Any]) -> Result:
             "warn", "Transcript", "no Claude Code transcripts found, so /contextrail:status can't show usage"
         )
     for path in found:
-        usage = last_usage(str(path), cfg["window_tokens"])
+        usage = last_usage(str(path), cfg["window_tokens"], facts.project_root(str(cwd)))
         if usage is None:
             continue
         detail = f"{usage.describe()}, {where}. Window size from {WINDOW_SOURCES[usage.window_source]}"
-        if usage.window_source != "assumed":
+        if usage.window_source not in ("assumed", "estimated"):
             return Result("ok", "Transcript", detail)
         limits = config.thresholds(cfg, usage.window, start_tokens(str(path)) or 0)
         if limits.soft < limits.soft_wanted:
             detail += (
-                f". With the assumed size, the {cfg['soft_pct']}% cap puts the handoff at {limits.soft:,} "
+                f". With the {usage.window_source} size, the {cfg['soft_pct']}% cap puts the handoff at {limits.soft:,} "
                 f"instead of {limits.soft_wanted:,}"
             )
         return Result("warn", "Transcript", detail)
@@ -296,7 +301,7 @@ def check_delivery(root: Path, cfg: Dict[str, Any]) -> Result:
         return Result("warn", "Handoff", f"loads, but {problems[0]}, so changes since it can't be checked{shortened}")
     return Result(
         "ok", "Handoff",
-        f"loads on {', '.join(sources)}: {len(context):,} characters (≈{len(context) // 4:,} tokens){shortened}",
+        f"loads on {', '.join(sources)}: {handoff.units(context):,} characters (≈{len(context) // 4:,} tokens){shortened}",
     )
 
 

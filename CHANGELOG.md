@@ -10,6 +10,14 @@ This release is about trust: each project's handoffs stay its own and private to
 - **Existing files are made private** at the first session start (folders 0700, files 0600, on macOS and Linux).
 - **Claude Code 2.1.163 or newer** is needed for ContextRail, and **2.1.286 or newer** for `contextrail-continue`. [docs/compatibility.md](docs/compatibility.md) has the details.
 - Update both plugins, then restart Claude Code.
+- **Shares of the window are now shares of Claude Code's auto-compact window**, the size `/context` shows as 100% (about 400k on most current 1M-window models). The default token settings decide as before, but a larger `soft_tokens` or Lightning limit is capped at 50% of that window, so the handoff comes before auto-compaction: Lightning at 300k hands off at 200k on a 400k window. To keep a later point, raise `soft_pct` and `hard_pct`. A `window_tokens` you set should be that size too.
+
+### Context measured as Claude Code measures it
+
+- **The same numbers as Claude Code:** since 2.1.336, Claude Code's `/context` and status line measure context against its auto-compact window, about 400k on most current 1M-window models, while ContextRail measured it against the whole 1M window. A request said "307,561 tokens of context (≈31% of a 1M window)" while Claude Code showed 77%. Requests, handoffs, `/contextrail:status` and the doctor now say "307,561 tokens of context (77% of the 400k auto-compact window)", and the window caps count against the same size.
+- **Where the size comes from:** the status-line wrapper works out the auto-compact window from Claude Code's `used_percentage` and narrows it down as the session goes on. Without it, the hooks read `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `DISABLE_AUTO_COMPACT`, `DISABLE_COMPACT` and the `autoCompactWindow`, per-model and `autoCompactEnabled` settings that `/autocompact` and `/config` write. Failing those, a 1M-window model is estimated at 400k, and the request says the size is estimated.
+- **1M models by name:** Opus and Sonnet 4.6 and later, Haiku 5 and later, and Fable are known to have a 1M window without a `[1m]` tag. Before, ContextRail assumed 200k for them until a session passed 200k.
+- **The status line's share is labelled with its window:** the rail showed Claude Code's share of the auto-compact window as "77% of 1M window". It now says "77% of 400k window".
 
 ### Data safety
 
@@ -23,7 +31,8 @@ This release is about trust: each project's handoffs stay its own and private to
 
 - **Hook feedback instead of an error:** on Claude Code 2.1.163 and later, a handoff request and a fix request reach the agent as Stop feedback, which Claude Code doesn't label "Stop hook error occurred". Older versions get a blocked stop as before. `request_style` (`auto`, `feedback`, `block`) chooses. Checked in real Claude Code 2.1.310 with `tools/integration.py`: the request arrived as feedback and no hook error was reported.
 - **API errors:** a new StopFailure hook notices a turn that ended on a rate limit or another API error. The saved handoff stays as it was, a request made in the last 15 minutes doesn't count as an attempt, and `/contextrail:status` shows the error.
-- **Repeated events do nothing twice:** the same Stop event saves its handoff once, and a SessionStart repeated within a minute loads it once.
+- **Repeated events do nothing twice:** the same Stop event saves its handoff once, and a SessionStart repeated within a minute loads it once. With two copies of the plugin installed, the same Stop event also asks once (it asked twice, and counted two attempts), asks for a fix once, and the same PreCompact event saves once.
+- **No second copy of the handoff:** a handoff that needed fixing was written out twice in the conversation, because the fix request asked for the whole block again. Most fix requests were for a handoff a few percent over `max_chars`. A handoff up to 25% over it is now saved as it is (it loads shortened if it doesn't fit), and a fix request asks for only the sections that change, which ContextRail puts into the handoff it already has.
 - **Why it asked:** the rule and numbers behind each request are kept in the session's state, shown by `/contextrail:status`, and saved in the handoff's meta.
 - **Scheduled tasks** (`/loop`, reminders) are named in the request, so the handoff lists them for the next session. They never hold the request back.
 
@@ -38,6 +47,7 @@ This release is about trust: each project's handoffs stay its own and private to
 
 - **Scheduled tasks no longer hold the offer for good:** a recurring task never holds it, and a one-shot task holds it only when it is due within the hour and isn't a re-armed `/loop`. The pane names the scheduled tasks, and Lightning Mode asks y/n instead of counting down while one exists.
 - It recognises requests sent as Stop feedback, and shows its "this Stop hook error is ContextRail's request" note only for a blocked stop.
+- After a fix that holds only some sections, the new session starts with the resume prompt of the handoff it fixed.
 
 ### Commands
 
@@ -47,13 +57,16 @@ This release is about trust: each project's handoffs stay its own and private to
 
 ### Fixes
 
+- `/contextrail:status` showed the newest transcript in the folder, which can be another session's. It now shows its own session's.
+- `fork` is a SessionStart source `inject_on` may name, without a warning from the doctor.
+- The doctor measured the loaded handoff in characters, not in the UTF-16 units Claude Code's limit counts.
 - A transcript line whose `message` or `usage` wasn't an object crashed the PostToolUse, PreCompact and SessionEnd hooks (logged, not shown). Found by the new malformed-payload tests.
 - The doctor's storage check created a missing data folder readable by other users.
 - **Text on Windows:** the hooks read Claude Code's payload in the console's code page, not as the UTF-8 it is, so text outside that code page, such as a handoff's "≈" or "→", was garbled. The commands and the status line printed in that code page too, so `/contextrail:status` stopped at its first "≈" and the status line printed nothing. All of it is UTF-8 now, git's output is read as UTF-8, and the resume prompt is passed to `clip` as UTF-16 with a byte order mark instead of in the code page, which failed on such text and lost the hook's "handoff saved" message. A folder from ContextRail 0.6 was listed twice, its name in two cases. Windows is still not supported ([docs/compatibility.md](docs/compatibility.md)).
 
 ### Development
 
-- **CI:** the Python suite on Linux and macOS with Python 3.9 and 3.13, and on Windows without failing the build; from Python 3.10, text read or written without an encoding fails the suite, so code that would use Windows' code page shows up on every platform; a time budget for the suite and its slowest tests listed; ruff; hook latency against its budgets; both plugins validated on Claude Code 2.1.163, 2.1.286 and the latest, and the companion's tests run with `claude plugin test`; CodeQL; Dependabot for the workflows' actions; and, for each published release, the tagged source tested and attached with its checksums and test output. Real Claude Code sessions run by hand (`integration.yml`).
+- **CI:** the Python suite on Linux and macOS with Python 3.9 and 3.13, and on Windows; from Python 3.10, text read or written without an encoding fails the suite, so code that would use Windows' code page shows up on every platform; a time budget for the suite and its slowest tests listed; ruff; hook latency against its budgets; both plugins validated on Claude Code 2.1.163, 2.1.286 and the latest, and the companion's tests run with `claude plugin test`; CodeQL; Dependabot for the workflows' actions; and, for each published release, the tagged source tested and attached with its checksums and test output. Real Claude Code sessions run by hand (`integration.yml`).
 - **`tools/bench.py`** measures each hook as Claude Code runs it. **`tools/integration.py`** runs two real `claude -p` sessions: request, save, load.
 - **Evaluation:** plain-notes and facts-only baselines, a fixed held-out split, a blinded export for human reviewers with an agreement report (Cohen's kappa), the benchmark and ContextRail versions in every run, and requests found in both forms Claude Code saves them in. [docs/eval.md](docs/eval.md) now says what the numbers do and don't show; its run is labelled as benchmark 1 with ContextRail 0.5.0 prompts.
 - **Docs:** [docs/lifecycle.md](docs/lifecycle.md), [docs/compatibility.md](docs/compatibility.md) and [SECURITY.md](SECURITY.md).

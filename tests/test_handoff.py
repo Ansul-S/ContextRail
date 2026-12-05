@@ -1,6 +1,8 @@
 import unittest
 
-from contextrail import handoff
+import re
+
+from contextrail import handoff, prompts
 from contextrail.facts import Activity, CheckRun, GitState
 from tests.helpers import VALID_BODY
 
@@ -66,6 +68,50 @@ class SectionsTest(unittest.TestCase):
         self.assertIn("'## Next steps'", issues[0])
         self.assertIn("too long", issues[1])
         self.assertIn("Resume prompt", issues[2])
+
+
+class MergeTest(unittest.TestCase):
+    """A fix holds only the sections it changes; the draft has the rest."""
+
+    def test_replaces_the_sections_the_fix_holds(self):
+        fix = "## Done\n- `TokenBucket` in `api/limits.py`; `pytest -q` passed (12 tests).\n\n## Resume prompt\nGo on."
+        merged = handoff.merge(VALID_BODY, fix)
+        found = handoff.sections(merged)
+        self.assertEqual(found["done"], "- `TokenBucket` in `api/limits.py`; `pytest -q` passed (12 tests).")
+        self.assertEqual(found["resume prompt"], "Go on.")
+        self.assertEqual(found["goal"], handoff.sections(VALID_BODY)["goal"])
+        self.assertEqual([b[0] for b in handoff._blocks(merged)], [b[0] for b in handoff._blocks(VALID_BODY)])
+
+    def test_adds_new_sections_where_the_template_has_them(self):
+        draft = "## Goal\nShip it.\n\n## Done\n- Built; tests pass.\n\n## Resume prompt\nGo on."
+        merged = handoff.merge(draft, "## Next steps\n1. Run `make release`.\n\n## Custom\nx")
+        self.assertEqual([b[0] for b in handoff._blocks(merged)], ["goal", "done", "next steps", "resume prompt", "custom"])
+
+    def test_a_full_handoff_replaces_the_draft_and_text_without_sections_changes_nothing(self):
+        self.assertEqual(handoff.merge("## Goal\nOld\n\n## Done\n- x", VALID_BODY), VALID_BODY)
+        self.assertEqual(handoff.merge(VALID_BODY, "I fixed it."), VALID_BODY)
+        # A section the draft repeats keeps one copy, the fixed one; aliases name the same section.
+        merged = handoff.merge("## Goal\nA\n\n## Next\n1. a\n\n## Next steps\n1. b", "## Next steps\n1. c")
+        self.assertEqual(merged, "## Goal\nA\n\n## Next steps\n1. c")
+
+    def test_order_follows_the_template(self):
+        headings = re.findall(r"^## (.+)$", prompts.TEMPLATE, re.M)
+        self.assertEqual(headings, handoff.ORDER)
+
+
+class LengthTest(unittest.TestCase):
+    def test_a_little_over_the_limit_is_saved_with_a_note(self):
+        def padded(size):
+            return VALID_BODY.replace("## Known facts\n", "## Known facts\n- " + "x" * (size - len(VALID_BODY) - 3) + "\n")
+
+        body = padded(8_400)
+        self.assertEqual(handoff.problems(body, 8_000), [])
+        self.assertIn("8,400 characters, over max_chars (8,000)", handoff.overrun(body, 8_000))
+        self.assertEqual(handoff.overrun(VALID_BODY, 8_000), "")
+        far = padded(10_001)
+        self.assertEqual(handoff.problems(far, 8_000), [
+            "too long: 10,001 characters, limit 8,000. Cut detail but keep paths, decisions and next steps"])
+        self.assertEqual(handoff.overrun(far, 8_000), "")
 
 
 class MentionsTest(unittest.TestCase):
