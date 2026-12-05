@@ -36,7 +36,7 @@ in a fresh session; the handoff loads automatically.
 |  | Normal mode (the default) | Lightning Mode |
 | --- | --- | --- |
 | Turn it on | Nothing to do | `/contextrail:lightning 200k` |
-| When the handoff comes | At your handoff point, counted from where the session started | When the context reaches the size you chose |
+| When the handoff comes | At your handoff point, counted from where the session started | When the context reaches the size you chose, or 50% of the auto-compact window if that comes first (`soft_pct`) |
 | After the handoff | A checkpoint: keep working. At the wrap-up point comes the final handoff, and `contextrail-continue` asks y/n | `contextrail-continue` counts down 10 seconds, then starts a new session from the handoff |
 | To stay in the session | Press n or Esc, or send a prompt | Press n or Esc, or start typing |
 | Turn it off | — | `/contextrail:lightning off` |
@@ -148,7 +148,7 @@ claude plugin validate .
 claude plugin validate mods/contextrail-continue
 ```
 
-CI runs these on Linux and macOS with Python 3.9 and 3.13, checks both plugins with the oldest supported and the latest Claude Code, lints, and measures hook latency (`python3 tools/bench.py`). [CONTRIBUTING.md](CONTRIBUTING.md) explains how to try a change in a real session.
+CI runs the Python suite on Linux, macOS and Windows with Python 3.9 and 3.13 (it must pass on Windows, though ContextRail isn't supported there yet), checks both plugins with the oldest supported and the latest Claude Code, lints, and measures hook latency (`python3 tools/bench.py`). [CONTRIBUTING.md](CONTRIBUTING.md) explains how to try a change in a real session.
 
 ## Troubleshooting
 
