@@ -44,10 +44,10 @@ python3 -m tools.eval agreement ~/review-ana.csv ~/review-ben.csv --key ~/review
 
 - `cases` lists the cases found in the current folder's sessions with their split, and why others were left out.
 - `run` regenerates, writes the baselines, lists needs and judges. Without `--cases` it takes the oldest cases of the split, up to `--limit` (5). `--judge` picks the model for the needs and the verdicts (default `opus`). `--dry-run` lists the calls without making them: check the count before a real run. Each baseline adds 2 judgings per case, and `notes` one fork as well.
-- A run skips every result that already exists, stops at the first error, and records what it did in `run.json`, with the benchmark and ContextRail versions. Run it again to carry on.
+- A run skips every result that already exists, stops at the first error, and records what it did in `run.json`, with the benchmark and ContextRail versions. Run it again to carry on. Results are kept per benchmark and ContextRail version, so a run never reuses a handoff that an earlier version's prompts wrote.
 - `report` prints the numbers of the last run; `--write` puts them in the section below.
 
-Data stays outside the repository, in `~/.contextrail/eval/` (or under `CONTEXTRAIL_HOME`): `cases/<key>/` holds `case.json`, `gen-<cap>.json`, `gen-notes.json`, `needs.json` and `judge-<first>-<second>.json`. These hold session content, and so do the review sheets. The report holds numbers only. `/contextrail:purge --everything` deletes the eval data with everything else.
+Data stays outside the repository, in `~/.contextrail/eval/benchmark-<n>-contextrail-<version>/` (or under `CONTEXTRAIL_HOME`; the run of 23 October 2026 is in `~/.contextrail/eval/` itself): `cases/<key>/` holds `case.json`, `gen-<cap>.json`, `gen-notes.json`, `needs.json` and `judge-<first>-<second>.json`. These hold session content, and so do the review sheets. The report holds numbers only. `/contextrail:purge --everything` deletes the eval data with everything else.
 
 ## Targets for a release
 
