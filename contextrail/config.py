@@ -24,7 +24,8 @@ DEFAULTS: Dict[str, Any] = {
     # Where contextrail-continue offers a new session: "hard", or "soft" to offer it after
     # every handoff. Before the hard point, a handoff is a checkpoint and work goes on.
     "new_session_at": "hard",
-    # Context window in tokens. None means detect (see usage.resolve_window).
+    # The window that shares count against, in tokens: Claude Code's auto-compact window, the size its
+    # /context shows as 100%. None means detect (see usage.resolve_window).
     "window_tokens": None,
     # After a handoff is saved, ask again once context has grown by this much.
     "refresh_tokens": 40_000,
@@ -67,7 +68,7 @@ HARD_GAP = DEFAULTS["hard_tokens"] - DEFAULTS["soft_tokens"]
 ENV_PREFIX = "CONTEXTRAIL_"
 # Environment variables with the prefix that are not settings.
 ENV_ONLY = {"CONTEXTRAIL_HOME", "CONTEXTRAIL_DISABLE"}
-SESSION_SOURCES = ("startup", "resume", "clear", "compact")
+SESSION_SOURCES = ("startup", "resume", "clear", "compact", "fork")
 
 
 def home() -> Path:
@@ -291,8 +292,10 @@ def thresholds(cfg: Dict[str, Any], window: int, start: int = 0) -> Thresholds:
 WINDOW_FROM = {
     "config": "the window_tokens setting",
     "statusline": "the status line",
+    "claude": "Claude Code's auto-compact setting",
     "model": "the model name",
-    "observed": "usage above 200k",
+    "estimated": "an estimate for the model",
+    "observed": "usage past the usual window",
     "assumed": "an assumption",
 }
 
@@ -307,7 +310,7 @@ def _point(name: str, value: int, wanted: int, cap: int, pct: int, how: str) -> 
 
 def explain(cfg: Dict[str, Any], limits: Thresholds, window: int, source: str, start: int) -> List[str]:
     """Why the handoff and wrap-up points are where they are, and a warning when the
-    window size is assumed. Numbers and setting names only."""
+    window size is assumed or estimated. Numbers and setting names only."""
     if cfg["lightning_tokens"]:
         soft_how = f"lightning_tokens {cfg['lightning_tokens']:,}"
         if limits.soft_wanted > cfg["lightning_tokens"]:
@@ -322,14 +325,18 @@ def explain(cfg: Dict[str, Any], limits: Thresholds, window: int, source: str, s
         + _point("wrap-up at", limits.hard, limits.hard_wanted, limits.hard_cap, cfg["hard_pct"], hard_how)
         + f". Window {window:,} tokens, from {WINDOW_FROM.get(source, source)}."
     ]
-    if source == "assumed":
+    if source in ("assumed", "estimated"):
         moved = (
             f" Its {cfg['soft_pct']}% cap puts the handoff at {limits.soft:,} instead of {limits.soft_wanted:,}."
             if limits.soft < limits.soft_wanted
-            else f" The {cfg['soft_pct']}% and {cfg['hard_pct']}% caps are shares of this assumed size."
+            else f" The {cfg['soft_pct']}% and {cfg['hard_pct']}% caps are shares of this {source} size."
+        )
+        why = (
+            "Claude Code compacts most 1M-window models at about 400k, but it sets the size per account and model"
+            if source == "estimated" else "no status-line report and no window_tokens setting"
         )
         lines.append(
-            f"The window size is assumed: no status-line report and no window_tokens setting.{moved} "
+            f"The window size is {source}: {why}.{moved} "
             "Run /contextrail:doctor --setup-statusline, or set window_tokens in ~/.contextrail/config.json."
         )
     return lines

@@ -20,6 +20,14 @@ NARRATIVE_MARK = "<!-- contextrail:narrative -->"
 CARRIED_OVER = "_Carried over from the previous handoff"
 
 REQUIRED = ["Goal", "User's rules", "Done", "In progress", "Next steps", "Resume prompt"]
+# The sections in the order prompts.TEMPLATE lists them; a test keeps the two in step.
+ORDER = [
+    "Goal", "User's rules", "Done", "In progress", "Next steps", "Decisions", "Dead ends", "Known facts",
+    "Hypotheses", "How to run", "Open questions", "Verify first", "Resume prompt",
+]
+# A handoff up to this much over max_chars is saved as it is: a longer one loads shortened (shorten()),
+# and asking for a shorter one costs a second copy of the whole handoff in the conversation.
+LENGTH_SLACK = 1.25
 # Keys are headings as _key() normalizes them, so "User's rules" is "users rules".
 ALIASES = {
     "user rules": "users rules",
@@ -199,7 +207,7 @@ def problems(
     missing = [name for name in REQUIRED if not found.get(_key(name))]
     if missing:
         issues.append("missing or empty: " + ", ".join(f"'## {name}'" for name in missing))
-    if len(body) > max_chars:
+    if len(body) > max_chars * LENGTH_SLACK:
         issues.append(
             f"too long: {len(body):,} characters, limit {max_chars:,}. "
             "Cut detail but keep paths, decisions and next steps"
@@ -209,6 +217,51 @@ def problems(
     if activity is not None:
         issues += content_problems(body, activity, dirty or [])
     return issues
+
+
+def overrun(body: str, max_chars: int) -> str:
+    """A note for a handoff over max_chars that is still saved as it is, or ""."""
+    if max_chars < len(body) <= max_chars * LENGTH_SLACK:
+        return f"It is {len(body):,} characters, over max_chars ({max_chars:,}), so it may load shortened."
+    return ""
+
+
+def _blocks(body: str) -> List[List[str]]:
+    """The body as [key, text] per section, each text with its heading; text before the first
+    heading has the key ""."""
+    starts = [match.start() for match in SECTION_START_RE.finditer(body)]
+    blocks = [["", body[: starts[0] if starts else len(body)].strip()]]
+    for begin, end in zip(starts, starts[1:] + [len(body)]):
+        text = body[begin:end].strip()
+        match = HEADING_RE.match(text)
+        blocks.append([_key(match.group(1)) if match else "", text])
+    return [block for block in blocks if block[1]]
+
+
+def merge(draft: str, fix: str) -> str:
+    """The draft with each section the fix holds put in place of the draft's, and sections only the
+    fix holds added where the template has them. A fix answers a request to change some sections,
+    so it may hold only those; one with every section replaces the draft."""
+    changes = [block for block in _blocks(fix) if block[0]]
+    if not changes:
+        return draft
+    replaced = {key: text for key, text in changes}
+    merged: List[List[str]] = []
+    for key, text in _blocks(draft):
+        if key and key in replaced:
+            if replaced[key] is not None:
+                merged.append([key, replaced[key]])
+                replaced[key] = None  # a section the draft repeats keeps one copy
+        else:
+            merged.append([key, text])
+    rank = {_key(name): i for i, name in enumerate(ORDER)}
+    for key, text in changes:
+        if replaced.get(key) is None:
+            continue
+        replaced[key] = None
+        later = [i for i, (other, _) in enumerate(merged) if rank.get(other, -1) > rank.get(key, len(ORDER))]
+        merged.insert(later[0] if later else len(merged), [key, text])
+    return "\n\n".join(text for _, text in merged)
 
 
 def resume_prompt(body: str) -> str:

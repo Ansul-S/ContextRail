@@ -65,7 +65,7 @@ class StopTest(TempHome):
         self.at_tokens(102_000, model="claude-opus-5-5[1m]")
         out = self.stop(last_assistant_message="ok")
         self.assertEqual(out["decision"], "block")
-        self.assertIn("≈10% of a 1M window", out["reason"])
+        self.assertIn("102,000 tokens of context (≈26% of the 400k auto-compact window, estimated)", out["reason"])
 
     def test_raised_caps_on_a_large_window(self):
         with mock.patch.dict(os.environ, {"CONTEXTRAIL_SOFT_TOKENS": "300000", "CONTEXTRAIL_WINDOW_TOKENS": "1000000"}):
@@ -176,6 +176,7 @@ class StopTest(TempHome):
         self.at_tokens(135_000)
         self.assertIn("final handoff", self.stop(last_assistant_message="ok")["reason"])
         self.stop(last_assistant_message=block_message(), stop_hook_active=True)
+        self.later()
         self.at_tokens(140_000)
         self.stop(last_assistant_message=block_message())
         entry = store.load_state(self.project())["sessions"]["session-1"]
@@ -211,6 +212,8 @@ class StopTest(TempHome):
         self.assertIn("'## Next steps'", out["reason"])
         self.assertFalse(self.project().handoff.exists())
 
+        self.later()
+        self.at_tokens(103_000)  # the agent's reply to the fix request
         out = self.stop(last_assistant_message=bad, stop_hook_active=True)
         self.assertIn("Saved with problems", out["systemMessage"])
         self.assertIn("> Saved with problems", self.project().handoff.read_text(encoding="utf-8"))
@@ -223,10 +226,68 @@ class StopTest(TempHome):
         out = self.stop(last_assistant_message=block_message(), stop_hook_active=True)
         self.assertEqual(out["decision"], "block")
         self.assertIn("- mention or explain these uncommitted files edited in this session: `extra.py`", out["reason"])
+        write_transcript(self.transcript, [
+            user(), tool_use("t1", "Write", {"file_path": str(self.repo / "extra.py")}, tokens=102_000), tool_result("t1"),
+            assistant(105_000),
+        ])
+        self.later()
         out = self.stop(last_assistant_message=block_message(), stop_hook_active=True)
         self.assertIn("Saved with problems: mention or explain", out["systemMessage"])
         self.assertIn("> Saved with problems: mention or explain", self.project().handoff.read_text(encoding="utf-8"))
         self.assertIn("- Edited this session: `extra.py`", self.project().handoff.read_text(encoding="utf-8"))
+
+    def test_a_fix_holds_only_the_changed_sections_and_the_handoff_is_saved_whole(self):
+        # Before, the agent wrote the whole handoff a second time to fix one section.
+        (self.repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
+        session = [user(), tool_use("t1", "Write", {"file_path": str(self.repo / "extra.py")}, tokens=102_000), tool_result("t1")]
+        write_transcript(self.transcript, session)
+        out = self.stop(last_assistant_message=block_message(), stop_hook_active=True)
+        self.assertTrue(out["reason"].startswith(prompts.FIX))
+        self.assertIn("holds only the sections you change", out["reason"])
+        write_transcript(self.transcript, session + [assistant(103_000)])
+        fix = "## In progress\n- `extra.py`: a constant for the limiter, not used yet. Unverified."
+        out = self.stop(last_assistant_message=block_message(fix), stop_hook_active=True)
+        self.assertIn("handoff saved", out["systemMessage"])
+        self.assertNotIn("problems", out["systemMessage"])
+        narrative = handoff.narrative_of(self.project().handoff.read_text(encoding="utf-8"))
+        self.assertEqual(handoff.sections(narrative)["in progress"], fix.split("\n", 1)[1])
+        for key in ("goal", "users rules", "done", "next steps", "resume prompt"):
+            self.assertEqual(handoff.sections(narrative)[key], handoff.sections(VALID_BODY)[key])
+        self.assertEqual(self.project().resume.read_text(encoding="utf-8").strip(), VALID_BODY.split("## Resume prompt\n")[1])
+        self.assertIsNone(store.load_state(self.project())["sessions"]["session-1"]["draft"])
+
+    def test_a_little_over_max_chars_is_saved_as_it_is(self):
+        self.at_tokens(102_000)
+        os.environ["CONTEXTRAIL_MAX_CHARS"] = str(int(len(VALID_BODY) / 1.1))
+        out = self.stop(last_assistant_message=block_message(), stop_hook_active=True)
+        self.assertNotIn("decision", out)
+        self.assertIn("handoff saved", out["systemMessage"])
+        self.assertIn(f"{len(VALID_BODY):,} characters, over max_chars", out["systemMessage"])
+        os.environ["CONTEXTRAIL_MAX_CHARS"] = str(int(len(VALID_BODY) / 1.5))
+        self.at_tokens(150_000)
+        out = self.stop(last_assistant_message=block_message(VALID_BODY.replace("rate limiting", "limits")))
+        self.assertIn("- too long: ", out["reason"])
+
+    def test_the_same_stop_delivered_twice_acts_once(self):
+        # Two copies of the plugin run the same Stop hook with the same payload.
+        self.at_tokens(102_000)
+        self.assertEqual(self.stop(last_assistant_message="ok")["decision"], "block")
+        self.assertIsNone(self.stop(last_assistant_message="ok"))
+        self.assertEqual(store.load_state(self.project())["sessions"]["session-1"]["attempts"], 1)
+        bad = block_message("## Goal\nOnly a goal")
+        self.at_tokens(104_000)
+        self.assertEqual(self.stop(last_assistant_message=bad, stop_hook_active=True)["decision"], "block")
+        self.assertIsNone(self.stop(last_assistant_message=bad, stop_hook_active=True))
+        self.assertFalse(self.project().handoff.exists())
+        # Claude Code wrote the reply to the transcript between the two copies: still the same event.
+        self.at_tokens(104_500)
+        self.assertIsNone(self.stop(last_assistant_message=bad, stop_hook_active=True))
+        self.assertFalse(self.project().handoff.exists())
+        # Later, the same message at the same context is a new event.
+        state = store.load_state(self.project())
+        state["sessions"]["session-1"]["handled"]["time"] -= handlers.REPEAT_WINDOW
+        store.save_state(self.project(), state)
+        self.assertIn("Saved with problems", self.stop(last_assistant_message=bad, stop_hook_active=True)["systemMessage"])
 
     def test_content_checks_can_be_turned_off(self):
         (self.repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
@@ -251,9 +312,12 @@ class StopTest(TempHome):
         self.assertIn("handoff saved", out["systemMessage"])
 
     def test_gives_up_after_max_attempts(self):
-        self.at_tokens(102_000)
-        for _ in range(3):
+        for turn in range(3):
+            self.later()
+            self.at_tokens(102_000 + turn * 1_000)  # each turn adds to the context
             self.assertEqual(self.stop(last_assistant_message="ok")["decision"], "block")
+        self.later()
+        self.at_tokens(106_000)
         out = self.stop(last_assistant_message="ok")
         self.assertNotIn("decision", out)
         self.assertIn("/contextrail:handoff", out["systemMessage"])
@@ -285,6 +349,7 @@ class StopTest(TempHome):
         )
         self.assertIn("offers a new session after it, once the background tasks finish.", out["systemMessage"])
         self.assertIn("Still running: `pytest -q`; nothing is stopped.", out["systemMessage"])
+        self.later()
         self.at_tokens(150_000)
         self.assertNotIn("Background tasks", self.stop(last_assistant_message="ok")["reason"])
 
@@ -488,6 +553,12 @@ class PreCompactTest(TempHome):
         self.assertIsNone(handlers.on_stop(self.payload("Stop", last_assistant_message="ok")))
         write_transcript(self.transcript, compacted + [assistant(167_000, model=large)])
         self.assertEqual(handlers.on_stop(self.payload("Stop", last_assistant_message="ok"))["decision"], "block")
+
+    def test_the_same_compaction_delivered_twice_saves_once(self):
+        self.at_tokens(160_000)
+        self.assertIsNotNone(handlers.on_pre_compact(self.payload("PreCompact", trigger="auto")))
+        self.assertIsNone(handlers.on_pre_compact(self.payload("PreCompact", trigger="auto")))
+        self.assertEqual(store.archived(store.Project(self.repo)), [])
 
     def test_stub_when_no_previous_handoff(self):
         self.at_tokens(160_000)

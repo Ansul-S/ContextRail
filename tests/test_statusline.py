@@ -113,7 +113,7 @@ class StatusLineTest(TempHome):
         self.assertFalse(old.exists())
         self.assertTrue(recent.exists())
         first = self.report()["ts"]
-        statusline.record(sample(str(self.repo), used=6))
+        statusline.record(sample(str(self.repo)))
         self.assertEqual(self.report()["ts"], first)
         statusline.record(sample(str(self.repo), window=200_000))
         self.assertEqual(self.report()["window"], 200_000)
@@ -248,7 +248,7 @@ class WindowSourceTest(TempHome):
         found = usage.last_usage(str(self.transcript))
         self.assertEqual((found.window, found.window_source), (1_000_000, "statusline"))
         out = handlers.on_stop(self.payload("Stop", last_assistant_message="ok"))
-        self.assertIn("102,000 tokens of context (≈10% of a 1M window)", out["reason"])
+        self.assertIn("102,000 tokens of context (10% of a 1M window)", out["reason"])
 
     def test_precedence_and_freshness(self):
         statusline.record(sample(str(self.repo), session_id=self.transcript.stem, window=200_000))
@@ -257,7 +257,7 @@ class WindowSourceTest(TempHome):
         self.assertEqual(usage.last_usage(str(self.transcript), 500_000).window_source, "config")
         report = self.home / "sessions" / f"{self.transcript.stem}.json"
         report.write_text(json.dumps({"window": 200_000, "ts": time.time() - 25 * 3600}), encoding="utf-8")
-        self.assertEqual(usage.last_usage(str(self.transcript)).window_source, "model")
+        self.assertEqual(usage.last_usage(str(self.transcript)).window_source, "estimated")
 
     def test_status_and_doctor_name_the_source(self):
         folder = self.claude / "projects" / store.claude_slug(self.repo)
@@ -270,6 +270,113 @@ class WindowSourceTest(TempHome):
         transcript = doctor.check_transcript(self.repo, {"window_tokens": None})
         self.assertIn("Window size from the status line", transcript.detail)
         self.assertIn("last reported a 1,000,000-token window just now", doctor.check_statusline().detail)
+
+
+class CompactWindowTest(TempHome):
+    """Since 2.1.336 Claude Code's used_percentage is a share of its auto-compact window, as /context shows it."""
+
+    def payload(self, tokens, used, window=1_000_000, model="claude-opus-5-5", session_id=SESSION):
+        data = sample(str(self.repo), session_id=session_id, window=window, used=used)
+        data["model"] = {"id": model, "display_name": "Opus 5.5"}
+        data["context_window"]["current_usage"] = {"input_tokens": 2, "cache_read_input_tokens": tokens - 2}
+        return data
+
+    def report(self):
+        return store.read_json(self.home / "sessions" / f"{SESSION}.json")
+
+    def test_works_out_the_window_from_the_share(self):
+        # /context in a Claude Code 2.1.337 session: "244.6k / 400k (61%)".
+        statusline.record(self.payload(244_600, 61))
+        self.assertEqual((self.report()["window"], self.report()["compact_window"]), (1_000_000, 400_000))
+        self.assertEqual(usage.reported_window(SESSION), (400_000, 1_000_000))
+        # Early in a session the share says little, and the size most likely set is chosen.
+        self.assertEqual(statusline.measure(self.payload(20_000, 5), {})["compact_window"], 400_000)
+        self.assertEqual(statusline.measure(self.payload(17_000, 2), {})["compact_window"], 1_000_000)
+        self.assertEqual(statusline.measure(self.payload(50_591, 25, window=200_000), {})["compact_window"], 200_000)
+        # Before Claude Code 2.1.336 the share was of the whole window, and so is the window found.
+        self.assertEqual(statusline.measure(self.payload(50_591, 5), {})["compact_window"], 1_000_000)
+
+    def test_later_payloads_narrow_it_down_and_a_change_starts_again(self):
+        statusline.record(self.payload(50_000, 13))  # 370k to 400k: 400k is the likeliest
+        self.assertEqual(self.report()["compact_window"], 400_000)
+        statusline.record(self.payload(100_000, 26))  # 377k to 392k, so not 400k: 380k
+        self.assertEqual(self.report()["compact_window"], 380_000)
+        statusline.record(self.payload(110_000, 18))  # /autocompact 600k in the session
+        self.assertEqual(self.report()["compact_window"], 600_000)
+        # Another model in the session, or a payload with nothing to go on.
+        statusline.record(self.payload(110_000, 11, model="claude-sonnet-5-5"))
+        self.assertEqual(self.report()["compact_window"], 1_000_000)
+        self.assertEqual(statusline.compact_range(0, 5, 1_000_000), None)
+        self.assertEqual(statusline.compact_range(50_000, None, 1_000_000), None)
+        self.assertEqual(statusline.compact_range(50_000, 5, 200_000), None)  # numbers that don't fit together
+
+    def test_the_rail_shows_claude_codes_share_of_its_window(self):
+        os.environ.update(NO_COLOR="1", COLUMNS="120")
+        payload = self.payload(307_561, 77)
+        statusline.record(payload)
+        text = statusline.line(payload)
+        self.assertIn("  308k · ◆ handoff due · 77% of 400k window · Opus 5.5 · repo", text)
+        # The hooks measure against the same window, so the request says what Claude Code shows.
+        write_transcript(self.transcript.parent / f"{SESSION}.jsonl", [user(), assistant(2_000), assistant(307_561, model="claude-opus-5-5")])
+        found = usage.last_usage(str(self.transcript.parent / f"{SESSION}.jsonl"))
+        self.assertEqual(found.describe(), "307,561 tokens of context (77% of the 400k auto-compact window)")
+
+    def test_a_report_from_an_earlier_version_still_counts(self):
+        path = self.home / "sessions" / f"{SESSION}.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"window": 1_000_000, "used_pct": 5, "ts": time.time()}), encoding="utf-8")
+        self.assertEqual(usage.reported_window(SESSION), (1_000_000, 1_000_000))
+
+
+class ClaudeSettingTest(TempHome):
+    def settings(self, folder, data):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "settings.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def window(self, model="claude-opus-5-5", tokens=50_000):
+        write_transcript(self.transcript, [user(), assistant(tokens, model=model)])
+        found = usage.last_usage(str(self.transcript), None, self.repo)
+        return found.window, found.window_source
+
+    def test_reads_the_size_claude_code_uses(self):
+        self.assertEqual(self.window(), (400_000, "estimated"))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "250k"}):
+            self.assertEqual(self.window(), (250_000, "claude"))
+        with mock.patch.dict(os.environ, {"CLAUDE_CODE_AUTO_COMPACT_WINDOW": "50000"}):
+            self.assertEqual(self.window(), (100_000, "claude"))  # Claude Code's minimum
+        with mock.patch.dict(os.environ, {"DISABLE_AUTO_COMPACT": "1"}):
+            self.assertEqual(self.window(), (1_000_000, "claude"))
+        self.settings(self.claude, {"autoCompactWindow": 600_000})
+        self.assertEqual(self.window(), (600_000, "claude"))
+        self.assertEqual(self.window(model="claude-haiku-4-5"), (200_000, "claude"))  # never above the model's window
+        # /autocompact saves a size per model; the project's settings come after the user's.
+        self.settings(self.claude, {"modelSettings": {"opus": {"autoCompactWindow": "0.7M"}}})
+        self.assertEqual(self.window(), (700_000, "claude"))
+        self.assertEqual(self.window(model="claude-sonnet-5-5"), (400_000, "estimated"))
+        self.settings(self.repo / ".claude", {"autoCompactWindow": "auto"})
+        self.assertEqual(self.window(), (400_000, "estimated"))
+        self.settings(self.repo / ".claude", {"autoCompactEnabled": False})
+        self.assertEqual(self.window(), (1_000_000, "claude"))
+
+    def test_sizes_as_settings_write_them(self):
+        for value, size in ((400_000, 400_000), ("400000", 400_000), ("400k", 400_000), ("0.4M", 400_000),
+                            ("1,000,000", 1_000_000), (True, None), ("auto", None), (0, None), ([1], None)):
+            self.assertEqual(usage.parse_size(value), size, value)
+
+
+class StatusSessionTest(TempHome):
+    def test_status_reads_this_sessions_transcript(self):
+        folder = self.claude / "projects" / store.claude_slug(self.repo)
+        folder.mkdir(parents=True)
+        write_transcript(folder / "mine.jsonl", [user(), assistant(50_000)])
+        other = write_transcript(folder / "other.jsonl", [user(), assistant(90_000)])
+        os.utime(other, (time.time() + 5, time.time() + 5))  # another session, written later
+        for session, expected in (("mine", "50,000 tokens of context (≈25% of a 200k window, assumed), this session"),
+                                  ("", "90,000 tokens of context (≈45% of a 200k window, assumed), latest session")):
+            with mock.patch.dict(os.environ, {"CLAUDE_CODE_SESSION_ID": session}):
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                    status.main([str(self.repo)])
+            self.assertIn(f"Context:   {expected}\n", out.getvalue())
 
 
 class PluginRootTest(TempHome):

@@ -55,6 +55,13 @@ FEEDBACK_SINCE = (2, 1, 163)
 RELOAD_WINDOW = 60
 # An API error this soon after a request was the request's turn failing: it doesn't count as an attempt.
 FAILURE_WINDOW = 15 * 60
+# A Stop event with the message and context of one ContextRail acted on this recently is the same event
+# delivered again (two copies of the plugin run the same hook): it gets no second request, fix or save.
+REPEAT_WINDOW = 60
+# Copies of the plugin run the same hook at once, a second or so apart, and Claude Code may write the
+# turn's reply to the transcript in between, so the context can differ: this soon, the message alone
+# identifies the event. A new turn takes longer than this, as the agent has to write its reply first.
+SAME_EVENT_SECONDS = 5
 META_FORMAT = 2
 
 
@@ -176,6 +183,21 @@ def feedback_supported(payload: Payload, cfg: Dict[str, Any]) -> bool:
     return version is not None and version >= FEEDBACK_SINCE
 
 
+def _repeat(entry: Dict[str, Any], message: Optional[str], usage: Optional[Usage]) -> bool:
+    """Whether ContextRail already acted on this Stop event: the same message at the same context, just now."""
+    seen = entry["handled"]
+    if not isinstance(seen, dict) or not isinstance(seen.get("time"), (int, float)):
+        return False
+    age = time.time() - seen["time"]
+    if seen.get("message") != store.sha256(message or "") or not 0 <= age < REPEAT_WINDOW:
+        return False
+    return age < SAME_EVENT_SECONDS or seen.get("tokens") == (usage.tokens if usage else None)
+
+
+def _handled(entry: Dict[str, Any], message: Optional[str], usage: Optional[Usage]) -> None:
+    entry["handled"] = {"message": store.sha256(message or ""), "tokens": usage.tokens if usage else None, "time": time.time()}
+
+
 def _continue(payload: Payload, cfg: Dict[str, Any], text: str, note: str) -> Dict[str, Any]:
     """Output that keeps the turn going with text for the agent and a note for the person."""
     if feedback_supported(payload, cfg):
@@ -248,9 +270,9 @@ def on_stop(payload: Payload) -> Output:
         entry = store.session(state, _session_id(payload))
         entry["updated"] = time.time()
         if body is not None:
-            output = _receive(payload, root, project, cfg, entry, body)
+            output = _receive(payload, root, project, cfg, entry, body, message)
         else:
-            output = _maybe_request(payload, cfg, entry, message)
+            output = _maybe_request(payload, cfg, entry, message, root)
         store.save_state(project, state)
     return output
 
@@ -267,17 +289,23 @@ def _already_saved(project: store.Project, payload: Payload, entry: Dict[str, An
 
 
 def _receive(
-    payload: Payload, root: Path, project: store.Project, cfg: Dict[str, Any], entry: Dict[str, Any], body: str
+    payload: Payload, root: Path, project: store.Project, cfg: Dict[str, Any], entry: Dict[str, Any], body: str,
+    message: Optional[str] = None,
 ) -> Output:
-    usage = last_usage(_transcript(payload), cfg["window_tokens"])
-    if _already_saved(project, payload, entry, body, usage):
+    usage = last_usage(_transcript(payload), cfg["window_tokens"], root)
+    if _already_saved(project, payload, entry, body, usage) or _repeat(entry, message, usage):
         return None
+    if entry["draft"] is not None and entry["retries"] > 0 and payload.get("stop_hook_active"):
+        # The reply to a fix request: it holds the sections it changes, and the draft has the rest.
+        body = handoff.merge(entry["draft"], body)
     recorded = _record(payload, root)
     git, activity = recorded
     checked = activity if cfg["content_checks"] else None
     issues = handoff.problems(body, cfg["max_chars"], checked, git.dirty if git else [])
     if issues and entry["retries"] < 1:
         entry["retries"] += 1
+        entry["draft"] = body
+        _handled(entry, message, usage)
         return _continue(payload, cfg, prompts.fix(issues), "ContextRail: the handoff is incomplete; asking for a fix.")
     notes = [f"Saved with problems: {'; '.join(issues)}."] if issues else []
     limits = config.thresholds(cfg, usage.window, _start(entry, payload)) if usage else None
@@ -289,33 +317,38 @@ def _receive(
     resume = _save(project, root, cfg, payload, usage, recorded, body, notes, extra={"kind": kind, "trigger": trigger})
     entry.update(
         attempts=0, retries=0, saved_tokens=usage.tokens if usage else 0, warned_tokens=None, gave_up=False,
-        asked_kind=None, saved_kind=kind, question_notice=False, deferred_notice=False, trigger=None,
+        asked_kind=None, saved_kind=kind, question_notice=False, deferred_notice=False, trigger=None, draft=None,
         # The next session starts from a requested final handoff: once these tasks finish, ask for it again.
         saved_running=asked == "final" and bool(_in_flight(payload.get("background_tasks"))),
     )
+    _handled(entry, message, usage)
     if config.splits(cfg) and kind == "checkpoint":
         later = f" at {limits.hard:,} tokens" if limits else " at the wrap-up point"
-        message = (
+        note = (
             f"ContextRail: checkpoint handoff saved to {tilde(project.handoff)}. Keep working: the final "
             f"handoff and the offer of a new session come{later}. Type /clear to continue from this one sooner."
         )
     else:
-        message = (
+        note = (
             f"ContextRail: handoff saved to {tilde(project.handoff)}. Type /clear to continue in a "
             "fresh session; the handoff loads automatically."
         )
     if resume and cfg["copy_resume_prompt"] and copy_to_clipboard(resume):
-        message += " The resume prompt is on your clipboard."
+        note += " The resume prompt is on your clipboard."
     if issues:
-        message += f" Saved with problems: {'; '.join(issues)}."
-    return {"systemMessage": message}
+        note += f" Saved with problems: {'; '.join(issues)}."
+    elif handoff.overrun(body, cfg["max_chars"]):
+        note += " " + handoff.overrun(body, cfg["max_chars"])
+    return {"systemMessage": note}
 
 
-def _maybe_request(payload: Payload, cfg: Dict[str, Any], entry: Dict[str, Any], message: str) -> Output:
+def _maybe_request(
+    payload: Payload, cfg: Dict[str, Any], entry: Dict[str, Any], message: str, root: Optional[Path] = None,
+) -> Output:
     if payload.get("stop_hook_active"):
         return None  # never chain requests; the next turn will ask again
     transcript = _transcript(payload)
-    usage = last_usage(transcript, cfg["window_tokens"])
+    usage = last_usage(transcript, cfg["window_tokens"], root)
     if usage is None:
         return None
     start = _start(entry, payload)
@@ -325,7 +358,9 @@ def _maybe_request(payload: Payload, cfg: Dict[str, Any], entry: Dict[str, Any],
     saved = entry["saved_tokens"]
     due = config.next_request(cfg, limits, saved, entry["saved_kind"])
     if due - REPLY_MARGIN <= usage.tokens < due and await_reply(transcript, message):
-        usage = last_usage(transcript, cfg["window_tokens"]) or usage
+        usage = last_usage(transcript, cfg["window_tokens"], root) or usage
+    if _repeat(entry, message, usage):
+        return None  # this event already got its request
     # The final handoff was saved while background tasks ran; now they have finished, so the
     # next session gets their results. contextrail-continue holds its offer until then.
     finished = bool(entry["saved_running"]) and not running
@@ -371,6 +406,8 @@ def _maybe_request(payload: Payload, cfg: Dict[str, Any], entry: Dict[str, Any],
         }
     entry["attempts"] += 1
     entry["retries"] = 0
+    entry["draft"] = None
+    _handled(entry, message, usage)
     entry["asked_kind"] = kind
     entry["trigger"] = {
         "kind": kind if split else "final", "tokens": usage.tokens, "handoff_at": limits.soft, "wrap_up_at": limits.hard,
@@ -491,7 +528,7 @@ def on_post_tool(payload: Payload) -> Output:
     root, project, cfg = _open(payload)
     if not cfg["enabled"]:
         return None
-    usage = last_usage(_transcript(payload), cfg["window_tokens"])
+    usage = last_usage(_transcript(payload), cfg["window_tokens"], root)
     # Below the limit counted from zero, it is below it from any start; this runs on every tool call.
     if usage is None or usage.tokens < config.thresholds(cfg, usage.window).hard:
         return None
@@ -521,7 +558,7 @@ def on_pre_compact(payload: Payload) -> Output:
     root, project, cfg = _open(payload)
     if not cfg["enabled"]:
         return None
-    usage = last_usage(_transcript(payload), cfg["window_tokens"])
+    usage = last_usage(_transcript(payload), cfg["window_tokens"], root)
     with store.locked(project):
         state = store.load_state(project)
         entry = store.session(state, _session_id(payload))
@@ -531,16 +568,30 @@ def on_pre_compact(payload: Payload) -> Output:
         # counted from the first reply after it.
         entry.update(
             attempts=0, retries=0, saved_tokens=None, warned_tokens=None, gave_up=False, start_tokens=None,
-            asked_kind=None, saved_kind=None, saved_running=False, question_notice=False, trigger=None,
+            asked_kind=None, saved_kind=None, saved_running=False, question_notice=False, trigger=None, draft=None,
         )
         entry["updated"] = time.time()
         store.save_state(project, state)
-        if fresh:
+        if fresh or _saved_before_compaction(project, payload, usage):
             return None
         kind = "manual" if payload.get("trigger") == "manual" else "automatic"
         note = f"Saved automatically before {kind} compaction, without a summary from the agent."
         _checkpoint(project, root, cfg, payload, usage, _record(payload, root), note, "before compaction")
     return {"systemMessage": "ContextRail: saved the session facts before compaction; they load again afterwards."}
+
+
+def _saved_before_compaction(project: store.Project, payload: Payload, usage: Optional[Usage]) -> bool:
+    """Whether the current handoff is this session's facts, saved for this very compaction: the same
+    PreCompact event delivered twice saves once."""
+    meta = store.read_json(project.meta)
+    trigger = meta.get("trigger") if isinstance(meta.get("trigger"), dict) else {}
+    seconds = age_seconds(str(meta.get("saved_at") or ""))
+    return (
+        meta.get("kind") == "facts only" and trigger.get("rule") == "before compaction"
+        and meta.get("session_id") == (_session_id(payload) or None)
+        and seconds is not None and 0 <= seconds < REPEAT_WINDOW
+        and (seconds < SAME_EVENT_SECONDS or meta.get("tokens") == (usage.tokens if usage else None))
+    )
 
 
 def _checkpoint(
@@ -576,7 +627,7 @@ def on_session_end(payload: Payload) -> Output:
     root, project, cfg = _open(payload)
     if not cfg["enabled"]:
         return None
-    usage = last_usage(_transcript(payload), cfg["window_tokens"])
+    usage = last_usage(_transcript(payload), cfg["window_tokens"], root)
     if usage is None or usage.tokens < cfg["checkpoint_tokens"]:
         return None
     with store.locked(project):

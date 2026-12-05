@@ -36,7 +36,7 @@ in a fresh session; the handoff loads automatically.
 |  | Normal mode (the default) | Lightning Mode |
 | --- | --- | --- |
 | Turn it on | Nothing to do | `/contextrail:lightning 200k` |
-| When the handoff comes | At your handoff point, counted from where the session started | When the context reaches the size you chose |
+| When the handoff comes | At your handoff point, counted from where the session started | When the context reaches the size you chose, or 50% of the auto-compact window if that comes first (`soft_pct`) |
 | After the handoff | A checkpoint: keep working. At the wrap-up point comes the final handoff, and `contextrail-continue` asks y/n | `contextrail-continue` counts down 10 seconds, then starts a new session from the handoff |
 | To stay in the session | Press n or Esc, or send a prompt | Press n or Esc, or start typing |
 | Turn it off | — | `/contextrail:lightning off` |
@@ -107,12 +107,14 @@ ContextRail never answers or hides anything in Claude Code's own interface. Clau
 
 ## Settings
 
-Settings go in `~/.contextrail/config.json`. Create the file if it doesn't exist. For example, for long sessions on a 1M-token window:
+Settings go in `~/.contextrail/config.json`. Create the file if it doesn't exist. For example, for longer sessions on a 1M-window model, which Claude Code compacts at about 400k:
 
 ```json
 {
-  "soft_tokens": 400000,
-  "hard_tokens": 550000
+  "soft_tokens": 200000,
+  "hard_tokens": 250000,
+  "soft_pct": 70,
+  "hard_pct": 80
 }
 ```
 
@@ -120,10 +122,10 @@ Settings go in `~/.contextrail/config.json`. Create the file if it doesn't exist
 | --- | --- | --- |
 | `soft_tokens` | 100,000 | The handoff point: this many tokens past where the session started |
 | `hard_tokens` | 130,000 | The wrap-up point: the final handoff and the offer of a new session. Must be above `soft_tokens` |
-| `soft_pct` / `hard_pct` | 50 / 65 | Caps as a share of the window, so small windows still hand off before auto-compaction |
+| `soft_pct` / `hard_pct` | 50 / 65 | Caps as a share of Claude Code's auto-compact window, the size `/context` shows as 100%, so the handoff comes before auto-compaction |
 | `new_session_at` | `"hard"` | Where a new session is offered: `"hard"`, or `"soft"` for after every handoff |
 | `lightning_tokens` | 0 (off) | Lightning Mode's size; set it with `/contextrail:lightning` |
-| `window_tokens` | detected | The window size, if ContextRail can't detect it |
+| `window_tokens` | detected | The auto-compact window, the size `/context` shows as 100%, if ContextRail can't detect it |
 | `refresh_tokens` | 40,000 | While you keep working after a handoff, ask again after this much growth |
 
 The fallbacks are cautious starting points for people who set nothing; no setting guarantees that a model keeps working well. A session never starts empty (Claude Code's own instructions and tools often take 30-50k tokens), which is why the token points count from where the session started. `/contextrail:status` shows the points you get and what set them.
@@ -146,7 +148,7 @@ claude plugin validate .
 claude plugin validate mods/contextrail-continue
 ```
 
-CI runs these on Linux and macOS with Python 3.9 and 3.13, checks both plugins with the oldest supported and the latest Claude Code, lints, and measures hook latency (`python3 tools/bench.py`). [CONTRIBUTING.md](CONTRIBUTING.md) explains how to try a change in a real session.
+CI runs the Python suite on Linux, macOS and Windows with Python 3.9 and 3.13 (it must pass on Windows, though ContextRail isn't supported there yet), checks both plugins with the oldest supported and the latest Claude Code, lints, and measures hook latency (`python3 tools/bench.py`). [CONTRIBUTING.md](CONTRIBUTING.md) explains how to try a change in a real session.
 
 ## Troubleshooting
 
@@ -154,8 +156,10 @@ CI runs these on Linux and macOS with Python 3.9 and 3.13, checks both plugins w
 | --- | --- |
 | "Stop hook error occurred" | That is ContextRail's handoff request on Claude Code before 2.1.163, or with `request_style` `block`. Nothing failed; ctrl+o shows it. Update Claude Code to see it as hook feedback. |
 | A rate limit or API error during the handoff | Nothing is lost: the previous handoff stays current, and the request is made again at the next stop. `/contextrail:status` shows the error. |
-| No handoff request, though the session is long | Run `/contextrail:status`. If it says the window size is assumed, run `/contextrail:doctor --setup-statusline` or set `window_tokens`. The request also waits while background tasks run or the agent waits for your answer. |
-| The handoff came earlier than your setting | On a small or assumed window, `soft_pct` caps it. `/contextrail:status` says which rule decided. |
+| No handoff request, though the session is long | Run `/contextrail:status`. If it says the window size is assumed or estimated, run `/contextrail:doctor --setup-statusline` or set `window_tokens`. The request also waits while background tasks run or the agent waits for your answer. |
+| The handoff came earlier than your setting | `soft_pct` caps it at a share of the auto-compact window: 50% is 200k of a 400k window. `/contextrail:status` says which rule decided. |
+| ContextRail's share differs from `/context` | ContextRail estimates the window as 400k for 1M-window models when it can't read it. `/contextrail:doctor --setup-statusline` lets it read the size from Claude Code; or set `window_tokens` to the size `/context` shows. |
+| A second, shorter handoff block after a fix request | That is the fix: it holds only the sections that needed changing, and ContextRail puts them into the first block. |
 | No y/n question, or no Lightning countdown | Check that `contextrail-continue` is installed and enabled, and see the previous rows: it waits for running tasks and for your answer. |
 | A change or update seems ignored | Restart Claude Code fully. `/clear` doesn't reload plugin hooks. |
 | Anything else | Run `/contextrail:doctor`. Hook errors go to `~/.contextrail/error.log`. |

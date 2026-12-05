@@ -1,7 +1,9 @@
 """`cr.py statusline [-- COMMAND]`: an optional status-line wrapper.
 
-Hooks are not told the size of the context window, but the status line is.
-The wrapper records it for the hooks, then prints the user's own status line,
+Hooks are not told the size of the context window, but the status line is: the
+model's whole window, and the share Claude Code's used_percentage gives, which
+since 2.1.336 is a share of its auto-compact window. The wrapper works that
+window out and records both for the hooks, then prints the user's own status line,
 or a short one of its own. `cr.py doctor --setup-statusline` writes a launcher
 that keeps working when an update moves the plugin, and prints the settings
 entry to add. ContextRail never edits Claude Code's settings itself.
@@ -21,7 +23,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import config, facts, store
 from .config import tilde
-from .usage import LARGE_WINDOW, session_report, start_tokens
+from .usage import REPORT_FRESH, percent, session_report, short, start_tokens
 
 PLUGIN_ROOT = Path(__file__).resolve().parent.parent
 WRITE_EVERY = 5
@@ -86,20 +88,89 @@ def _context(payload: Dict[str, Any]) -> Tuple[Optional[int], Dict[str, Any]]:
     return (window if isinstance(window, int) and window > 0 else None), info
 
 
-def record(payload: Dict[str, Any]) -> None:
-    """Note the session's window size for the hooks, at most every few seconds."""
+def _tokens(info: Dict[str, Any]) -> int:
+    current = info.get("current_usage") if isinstance(info.get("current_usage"), dict) else {}
+    counts = [current.get(key) for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
+    return sum(count for count in counts if isinstance(count, int) and not isinstance(count, bool) and count > 0)
+
+
+def _used(info: Dict[str, Any]) -> Optional[float]:
+    used = info.get("used_percentage")
+    return used if isinstance(used, (int, float)) and not isinstance(used, bool) and 0 <= used <= 100 else None
+
+
+def compact_range(tokens: int, used: Optional[float], window: int) -> Optional[Tuple[float, float]]:
+    """The auto-compact window sizes, (low, high], for which Claude Code shows `used` percent at these
+    tokens. It shows round(tokens / size × 100), at most 100, and the size is never above the window.
+    None when there is nothing to go on, or the numbers don't fit together."""
+    if used is None or tokens <= 0:
+        return None
+    half = 0.5 if float(used).is_integer() else 0.005
+    low = 0.0 if used >= 100 else tokens * 100 / (used + half)
+    high = min(tokens * 100 / (used - half), window) if used - half > 0 else float(window)
+    return (low, high) if low < high else None
+
+
+def pick_size(low: float, high: float, window: int) -> int:
+    """The size in (low, high] the setting most likely holds: the whole window, else the roundest."""
+    if low < window <= high:
+        return window
+    for step in (100_000, 50_000, 10_000, 5_000, 1_000, 100, 1):
+        size = (int(low // step) + 1) * step
+        if size <= high:
+            return size
+    return int(high)
+
+
+def measure(payload: Dict[str, Any], previous: Dict[str, Any]) -> Dict[str, Any]:
+    """The session's report: the window, and the auto-compact window worked out from this payload's
+    used_percentage, narrowed by the earlier payloads of the same session and model. {} without a window."""
     window, info = _context(payload)
+    if window is None:
+        return {}
+    model = payload.get("model") if isinstance(payload.get("model"), dict) else {}
+    model_id = model.get("id") if isinstance(model.get("id"), str) else None
+    tokens, used = _tokens(info), _used(info)
+    span = previous.get("range")
+    known = (
+        previous.get("window") == window and previous.get("model") == model_id
+        and isinstance(span, list) and len(span) == 2 and all(isinstance(x, (int, float)) for x in span)
+    )
+    found = compact_range(tokens, used, window)
+    if found and known:
+        low, high = max(found[0], span[0]), min(found[1], span[1])
+        if low >= high:
+            low, high = found  # the size changed in the session (/autocompact, settings): start again
+    elif found:
+        low, high = found
+    elif known:
+        low, high = span
+    else:
+        return {"window": window, "compact_window": window, "range": None, "model": model_id, "used_pct": used}
+    return {
+        "window": window, "compact_window": pick_size(low, high, window), "range": [low, high],
+        "model": model_id, "used_pct": used,
+    }
+
+
+def _previous(payload: Dict[str, Any]) -> Tuple[Optional[Path], Dict[str, Any]]:
     session_id = payload.get("session_id")
     path = session_report(session_id) if isinstance(session_id, str) else None
-    if window is None or path is None:
+    return path, (store.read_json(path) if path else {})
+
+
+def record(payload: Dict[str, Any]) -> None:
+    """Note the session's window sizes for the hooks: at once when they change, else at most every few seconds."""
+    path, previous = _previous(payload)
+    report = measure(payload, previous)
+    if not report or path is None:
         return
     now = time.time()
-    previous = store.read_json(path)
     stamp = previous.get("ts")
-    if previous.get("window") == window and isinstance(stamp, (int, float)) and 0 <= now - stamp < WRITE_EVERY:
+    same = all(previous.get(key) == report[key] for key in ("window", "compact_window"))
+    if same and isinstance(stamp, (int, float)) and 0 <= now - stamp < WRITE_EVERY:
         return
-    used = info.get("used_percentage")
-    report = {"window": window, "used_pct": used if isinstance(used, (int, float)) else None, "ts": now}
+    report["ts"] = now
     try:
         store.write_atomic(path, json.dumps(report))
     except OSError:
@@ -117,8 +188,7 @@ def _prune(folder: Path, now: float) -> None:
             continue
 
 
-def _short(tokens: int) -> str:
-    return f"{tokens / LARGE_WINDOW:g}M" if tokens >= LARGE_WINDOW else f"{round(tokens / 1000)}k"
+_short = short
 
 
 def _ago(seconds: float) -> str:
@@ -293,16 +363,16 @@ def _state(tokens: int, view: View, mode: str) -> List[Tuple[int, str, str]]:
 
 def line(payload: Dict[str, Any]) -> str:
     """ContextRail's own status line, as in EXAMPLE: the rail, then what the hooks do next."""
-    window, info = _context(payload)
-    if window is None:
+    _, previous = _previous(payload)
+    stamp = previous.get("ts")
+    fresh = isinstance(stamp, (int, float)) and 0 <= time.time() - stamp < REPORT_FRESH
+    report = measure(payload, previous if fresh else {})
+    if not report:
         return ""
-    current = info.get("current_usage") if isinstance(info.get("current_usage"), dict) else {}
-    tokens = sum(
-        int(current.get(key) or 0) for key in ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
-    )
-    pct = info.get("used_percentage")
-    if not isinstance(pct, (int, float)):
-        pct = 100 * tokens / window
+    _, info = _context(payload)
+    tokens, window = _tokens(info), report["compact_window"]
+    # Claude Code's own share, of the window it compacts in, as its /context shows it.
+    pct = report["used_pct"] if report["used_pct"] is not None else percent(tokens, window)
     view = _view(payload, window)
     mode = _colour_mode()
     model = payload.get("model") if isinstance(payload.get("model"), dict) else {}
@@ -373,10 +443,11 @@ def uses_wrapper(entry: Optional[Dict[str, Any]]) -> bool:
 
 
 def newest_report() -> Optional[Tuple[float, int]]:
-    """The time and window size of the latest report from any session."""
+    """The time and window size of the latest report from any session: the auto-compact window
+    where the report has one."""
     reports = [store.read_json(path) for path in (config.home() / "sessions").glob("*.json")]
     stamped = [
-        (report["ts"], report["window"])
+        (report["ts"], report["compact_window"] if isinstance(report.get("compact_window"), int) else report["window"])
         for report in reports
         if isinstance(report.get("ts"), (int, float)) and isinstance(report.get("window"), int)
     ]

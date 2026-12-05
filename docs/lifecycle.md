@@ -10,7 +10,7 @@ Due ──(background task running, or the agent asked you a question, below the
 Waiting ──(the task ends / you answer / the wrap-up point is reached)──► Due
 Due ──(Stop hook)──► Requested
 Requested ──(reply holds a handoff block)──► Validating
-Validating ──(problems, first time)──► Requested (one fix request)
+Validating ──(problems, first time)──► Requested (one fix request, for the sections to change, which are merged into the draft)
 Validating ──(fine, or problems a second time)──► Saved
 Saved (checkpoint) ──► Monitoring (asks again once context grows by refresh_tokens)
 Saved (final) ──(contextrail-continue)──► Resume offered
@@ -52,10 +52,11 @@ Every handler is safe to run twice for the same event, which happens when two co
 | Repeated event | Result |
 |---|---|
 | Stop with the same handoff, same session and context size, no request since | Saved once; the second one returns nothing. |
+| Stop with the same message within 60 s of a request, fix request or save, at the same context size (or within 5 s at any size, as Claude Code may write the reply between two copies) | Acted on once; the second one returns nothing and counts no attempt. |
 | Stop with `stop_hook_active` | Never a second request in a row; the next turn asks. |
 | SessionStart of the same kind in the same session within 60 s | Loaded once. A later `/clear` loads it again. |
 | StopFailure | Refunds at most the one request it followed. |
-| PreCompact, SessionEnd | Skip when this session saved recently. |
+| PreCompact, SessionEnd | Skip when this session saved recently. PreCompact also skips when it saved at the same context size within 60 s. |
 | `/contextrail:purge --yes`, `--restore N` | A second purge finds nothing to delete; a second restore of the same number restores what is now at that place in the list, which `/contextrail:history` shows first. |
 
 ## Locks

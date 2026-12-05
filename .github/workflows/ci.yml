@@ -15,22 +15,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Windows isn't supported in Claude Code yet (docs/compatibility.md), but the suite must pass there.
+        # ubuntu-latest (26.04) has no Python 3.9 build for setup-python, so Linux is pinned to 24.04.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
         python: ["3.9", "3.13"]
-        experimental: [false]
-        include:
-          # Windows is not supported yet (docs/compatibility.md): run the suite, don't fail the build on it.
-          - os: windows-latest
-            python: "3.9"
-            experimental: true
-          - os: windows-latest
-            python: "3.13"
-            experimental: true
     runs-on: ${{ matrix.os }}
-    continue-on-error: ${{ matrix.experimental }}
     timeout-minutes: 15
     env:
-      # The suite takes about 45 s on a laptop and about 1 min on a macOS runner.
+      # The suite takes about 45 s on a laptop, about 1 min on a macOS runner and 2 min on Windows.
       SUITE_BUDGET_SECONDS: 240
     steps:
       - uses: actions/checkout@v7

@@ -8,7 +8,7 @@ import time
 from unittest import mock
 
 from contextrail import config, doctor, handlers, history, prompts, purge, status, store
-from tests.helpers import START, VALID_BODY, TempHome, assistant, user, write_transcript
+from tests.helpers import MODEL, START, VALID_BODY, TempHome, assistant, user, write_transcript
 from tests.test_handlers import TASK, block_message
 
 
@@ -24,7 +24,7 @@ class Base(TempHome):
     def stop(self, **extra):
         return handlers.on_stop(self.payload("Stop", **extra))
 
-    def at_tokens(self, tokens, model="claude-sonnet-5-5", start=START, version=None):
+    def at_tokens(self, tokens, model=MODEL, start=START, version=None):
         entries = [user("start"), assistant(start, model=model), assistant(tokens, model=model)]
         write_transcript(self.transcript, versioned(entries, version) if version else entries)
 
@@ -162,6 +162,8 @@ class FailureTest(Base):
         self.assertEqual(entry["failure"]["error"], "rate_limit")
         self.assertEqual(self.project().handoff.read_text(encoding="utf-8"), saved)
         # The next turn that ends normally asks again.
+        self.later()
+        self.at_tokens(103_000)
         self.assertIn("<contextrail-handoff>", self.stop(last_assistant_message="ok")["reason"])
 
     def test_an_old_request_still_counts(self):
@@ -182,8 +184,9 @@ class FailureTest(Base):
         self.at_tokens(10_000)
         self.stop(last_assistant_message=block_message())
         saved = self.project().handoff.read_text(encoding="utf-8")
-        self.at_tokens(102_000)
-        for _ in range(config.DEFAULTS["max_attempts"] + 1):
+        for turn in range(config.DEFAULTS["max_attempts"] + 1):
+            self.later()
+            self.at_tokens(102_000 + turn * 1_000)  # each turn adds to the context
             self.stop(last_assistant_message="no block here")
         self.assertTrue(self.entry()["gave_up"])
         self.assertEqual(self.project().handoff.read_text(encoding="utf-8"), saved)

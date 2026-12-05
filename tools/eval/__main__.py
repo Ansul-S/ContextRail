@@ -185,7 +185,9 @@ def main(argv: Optional[List[str]] = None, harness: Optional[Harness] = None) ->
     agreeing.add_argument("--key", type=Path, required=True, help="the key export wrote beside the folder")
     args = parser.parse_args(argv)
 
-    h = harness or Harness(config.home() / "eval")
+    # A folder per benchmark and ContextRail version: run skips what exists, and must never reuse a
+    # handoff that an earlier version's prompts wrote.
+    h = harness or Harness(config.home() / "eval" / f"benchmark-{steps.BENCHMARK}-contextrail-{__version__}")
     try:
         if args.command == "cases":
             return show_cases(args.project)

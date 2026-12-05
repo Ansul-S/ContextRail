@@ -107,12 +107,19 @@ def request(
     )
 
 
+# mods/contextrail-continue recognises a fix request by its first words; a test keeps them in step.
+FIX = "ContextRail: the handoff needs fixing"
+
+
 def fix(issues: List[str]) -> str:
+    """Asks for the sections that need changing only: ContextRail merges them into the handoff it
+    has (handoff.merge), so the handoff isn't written out a second time."""
     listed = "\n".join(f"- {issue}" for issue in issues)
     return (
-        "ContextRail: the handoff needs fixing before it can be saved:\n"
+        f"{FIX} before it can be saved:\n"
         f"{listed}\n\n"
-        "Reply with the complete, corrected <contextrail-handoff> block."
+        "Reply with a <contextrail-handoff> block that holds only the sections you change, each under its "
+        "## heading and in full. ContextRail keeps the other sections as you wrote them, so don't repeat them."
     )
 
 

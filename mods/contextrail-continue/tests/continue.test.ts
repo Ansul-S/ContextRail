@@ -212,6 +212,23 @@ test('explains the Stop hook error and waits while ContextRail asks for a fix', 
   expect(seen.opened).toEqual(['contextrail-continue'])
 })
 
+test('a fix that holds only the changed sections keeps the resume prompt of the handoff it fixes', async ($, on) => {
+  const { clock, seen, world } = engine(on)
+  world.stopAnswer = { additionalContext: [REQUEST] }
+  await stop($, 'ok')
+  world.stopAnswer = { additionalContext: [`${FIX}:\n- missing or empty: '## Done'`] }
+  await stop($, HANDOFF)
+  world.stopAnswer = {}
+  await stop($, '<contextrail-handoff>\n## Done\n- Built; `pytest -q` passed.\n</contextrail-handoff>')
+  await clock.advance(500)
+  expect(seen.opened).toEqual(['contextrail-continue'])
+  const ui = await $.ui.mount({ ...PANE, surface: 'terminal' })
+  await ui.press({ key: 'yes' })
+  await clock.settle()
+  expect(seen.prompts).toEqual([RESUME])
+  await ui.unmount()
+})
+
 test('leaves a handoff the person asked for alone', async ($, on) => {
   const { clock, seen, world } = engine(on)
   world.stopAnswer = { block: 'Another plugin: run the linter before stopping.' }

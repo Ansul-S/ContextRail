@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import time
 from pathlib import Path
 from typing import List
@@ -22,11 +23,14 @@ def main(args: List[str]) -> int:
     print(f"Storage:   {tilde(project.dir)}")
 
     found = transcripts(cwd)
-    usage = last_usage(str(found[0]), cfg["window_tokens"]) if found else None
+    # Inside a session, Claude Code names it; its transcript is <session id>.jsonl. Else the newest.
+    own = [path for path in found if path.stem == os.environ.get("CLAUDE_CODE_SESSION_ID")]
+    found = own + [path for path in found if path not in own]
+    usage = last_usage(str(found[0]), cfg["window_tokens"], root) if found else None
     start = (start_tokens(str(found[0])) or 0) if usage else 0
     limits = config.thresholds(cfg, usage.window if usage else cfg["window_tokens"] or DEFAULT_WINDOW, start)
     if usage:
-        print(f"Context:   {usage.describe()}, latest session")
+        print(f"Context:   {usage.describe()}, {'this' if own else 'latest'} session")
         print(f"Start:     {start:,} tokens before any work; the token triggers count from there")
         print(f"Window:    {usage.window:,} tokens, from {doctor.WINDOW_SOURCES[usage.window_source]}")
     else:

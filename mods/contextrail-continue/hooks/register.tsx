@@ -10,6 +10,9 @@ const REQUEST = 'ContextRail: this session is at'
 // hard point: work goes on in the session after it, so no new session is offered.
 const CHECKPOINT = 'This handoff is a checkpoint:'
 const OWN = 'ContextRail:'
+// A fix request (prompts.FIX in ContextRail; a test keeps them in step) asks for the sections that need
+// changing only, so the reply that ends the turn may lack the resume prompt: the draft's then stands.
+const FIX = 'ContextRail: the handoff needs fixing'
 const BLOCK = /<contextrail-handoff>\s*([\s\S]*?)\s*<\/contextrail-handoff>/g
 // The same with each tag on a line of its own, so a tag quoted inside the handoff doesn't end it.
 const LINE_BLOCK = /^[ \t]*<contextrail-handoff>[ \t\r]*\n([\s\S]*?)\n[ \t]*<\/contextrail-handoff>[ \t\r]*$/gm
@@ -49,6 +52,7 @@ const PALE = '#9ccfff'
 type State = {
   isRequested: boolean // ContextRail asked for a handoff and none was saved since
   isCheckpoint: boolean // that request asked for a checkpoint
+  draftResume: string | undefined // the resume prompt of a handoff ContextRail asked to fix
   held: string | undefined // a saved handoff's resume prompt, waiting for background work to finish
   resume: string | undefined // the resume prompt while the person is asked, or counted down to
   left: number | undefined // seconds left in a Lightning countdown
@@ -328,7 +332,8 @@ async function keep($: EngineInterface, state: State, message = KEPT): Promise<v
 export const register: Register = (on, options) => {
   const afterManual = options['after_manual'] === true
   const state: State = {
-    isRequested: false, isCheckpoint: false, held: undefined, resume: undefined, left: undefined, offer: undefined,
+    isRequested: false, isCheckpoint: false, draftResume: undefined, held: undefined, resume: undefined, left: undefined,
+    offer: undefined,
     scheduled: [], oneShots: new Map(), loops: new Set(),
   }
 
@@ -355,6 +360,7 @@ export const register: Register = (on, options) => {
     state.held = undefined
     await withdraw($, state)
     state.isRequested = false
+    state.draftResume = undefined
     state.oneShots.clear()
     state.loops.clear()
     return next(e)
@@ -439,6 +445,10 @@ export const register: Register = (on, options) => {
       if (own.text.startsWith(REQUEST)) {
         state.isRequested = true
         state.isCheckpoint = own.text.includes(CHECKPOINT)
+        state.draftResume = undefined
+      } else if (own.text.startsWith(FIX)) {
+        const draft = handoffOf(e.last_assistant_message)
+        state.draftResume = (draft === undefined ? undefined : resumePromptOf(draft)) ?? state.draftResume
       }
       return result
     }
@@ -449,9 +459,11 @@ export const register: Register = (on, options) => {
     const isSaved = body !== undefined && (state.isRequested || afterManual || state.held !== undefined)
     if (isSaved) {
       const isOffered = !(state.isRequested && state.isCheckpoint)
+      const resume = resumePromptOf(body) ?? state.draftResume
       state.isRequested = false
+      state.draftResume = undefined
       if (isOffered) {
-        state.held = resumePromptOf(body) ?? FALLBACK
+        state.held = resume ?? FALLBACK
       }
     }
     if (state.held === undefined) {

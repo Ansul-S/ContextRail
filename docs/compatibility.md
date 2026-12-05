@@ -22,10 +22,10 @@ Real sessions: `tools/integration.py` runs two `claude -p` sessions. In the firs
 | Locking | `fcntl` | `fcntl` | `msvcrt` |
 | Clipboard copy of the resume prompt | `pbcopy` | `wl-copy`, `xclip` or `xsel` | `clip` |
 | Status-line launcher | Yes | Yes | No (a shell script) |
-| Python test suite in CI | 3.9 and 3.13 | 3.9 and 3.13 | 3.9 and 3.13, allowed to fail |
+| Python test suite in CI | 3.9 and 3.13 | 3.9 and 3.13 | 3.9 and 3.13, without the status-line launcher's tests |
 | Real Claude Code sessions | Tested: interactive end-to-end runs and `tools/integration.py` | Not yet: the manual integration workflow runs on Linux | Not tested |
 
-Windows: the hooks run `python3`, which a standard Windows install doesn't provide, and nothing has been tried in a real Claude Code session there. CI runs the suite on Windows so problems show up, but a failure there doesn't fail the build.
+Windows: the hooks run `python3`, which a standard Windows install doesn't provide, and nothing has been tried in a real Claude Code session there. The test suite runs on Windows in CI and must pass there, but that tests the code, not Claude Code on Windows.
 
 The `contextrail-continue` y/n pane and the Lightning countdown were tested in Claude Code's interactive terminal UI on macOS, driven through a pseudo-terminal by an end-to-end runner, and in everyday use. The desktop app, the IDE extensions, Linux terminals and other terminal emulators have not been tested.
 
